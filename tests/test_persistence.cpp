@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -22,6 +23,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1648,4 +1650,47 @@ UC_TEST(persistence, fifty_open_close_cycles_leave_no_residue) {
       UpsStore::read_file(store_path, StoreReadOptions{});
   UC_REQUIRE_OK(state);
   UC_CHECK_EQ(canonical_state_digest(*state.value()), digest);
+}
+
+UC_TEST(persistence, a_commit_waits_for_a_reader_of_the_store_head) {
+  uc_test::Fixture fixture("persistence-head-reader");
+  fixture.script.effects_log = fixture.scratch->file("effects.log");
+  UC_REQUIRE(fixture.build(GrantScope::BypassTransfer, ReserveUnit::Seconds, 600));
+  const std::filesystem::path store_path = fixture.store_options.path;
+
+  const Result<UpsRecord> initial = fixture.current();
+  UC_REQUIRE_OK(initial);
+  BindObligationRequest request;
+  request.authority = fixture.context;
+  request.ref = UpsRef{initial.value().id, initial.value().hardware, initial.value().revision};
+  request.now = Tick{1100};
+  request.obligation.ref = ObligationRef::parse("obl-keep").value();
+  request.obligation.load = LoadId::parse("load-1").value();
+  request.obligation.tier = ObligationTier::LifeSafety;
+  request.obligation.protection = ProtectionRequirement::MustRemainProtected;
+  request.obligation.asserted_by = AuthorityRef::parse("facility-ops").value();
+  request.obligation.asserted_at = Tick{1100};
+  request.obligation.expires_at = Tick{900000};
+
+  bool reader_opened = false;
+  bool committed = false;
+  {
+    // Another tool reading the store (an inspection, a backup, a scan) holds the
+    // head file open while the next commit replaces it, and closes it shortly
+    // after.
+    std::ifstream reader(store_path, std::ios::binary);
+    reader_opened = reader.is_open();
+    std::thread writer([&fixture, &request, &committed] {
+      committed = fixture.engine->bind_obligation(request).ok();
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    reader.close();
+    writer.join();
+  }
+  UC_CHECK(reader_opened);
+  // The replacement waits for the reader instead of failing the commit.
+  UC_CHECK(committed);
+  const Result<UpsRecord> after = fixture.current();
+  UC_REQUIRE_OK(after);
+  UC_CHECK(!(after.value().revision == initial.value().revision));
 }
