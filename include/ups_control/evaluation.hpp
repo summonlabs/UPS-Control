@@ -52,6 +52,11 @@ struct EvaluationReport {
 std::string describe_evaluation(const EvaluationReport& report);
 
 /// A snapshot of what one UPS can currently do, and why not.
+///
+/// A capability is ready exactly when a request for it, planned against this state
+/// and citing a grant that covers it, would be allowed at the same instant. The
+/// report is about the unit: that no adapter is bound to the session is a reason of
+/// the session and is reported by the evaluation alone.
 struct ReadinessReport {
   UpsId ups;
   StateRevision revision;
@@ -69,6 +74,7 @@ struct ReadinessReport {
   bool static_bypass_ready = false;
   bool maintenance_bypass_ready = false;
   bool transfer_ready = false;
+  /// A self test may be started. A battery test depends on \c reserve_outcome too.
   bool test_ready = false;
   bool recharge_authorized = false;
   bool discharge_authorized = false;

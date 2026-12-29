@@ -17,13 +17,17 @@
 // repetition count and statistic, and the cleanup state, and it removes every
 // store it created before returning.
 
+#include <charconv>
 #include <chrono>
 #include <cstdint>
-#include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <iterator>
 #include <memory>
+#include <random>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -77,6 +81,68 @@ TelemetryReport healthy_report(const UpsId& ups, HardwareGeneration hardware, Ti
   return report;
 }
 
+/// Binds the obligation that belongs to the stated workload scale.
+Status bind_workload_obligation(UpsControlEngine& engine, ControlContext context, Tick now) {
+  const UpsRecord unit = (*engine.units()).front();
+  BindObligationRequest request;
+  request.authority = context;
+  request.ref = UpsRef{unit.id, unit.hardware, unit.revision};
+  request.now = now;
+  request.obligation.ref = ObligationRef::parse("bench-obligation").value();
+  request.obligation.load = LoadId::parse("bench-load").value();
+  request.obligation.asserted_by = AuthorityRef::parse("facility-ops").value();
+  request.obligation.asserted_at = now;
+  return engine.bind_obligation(request).status();
+}
+
+/// Issues the grant that belongs to the stated workload scale.
+Status issue_workload_grant(UpsControlEngine& engine, ControlContext context, Tick now) {
+  const UpsRecord unit = (*engine.units()).front();
+  IssueGrantRequest request;
+  request.authority = context;
+  request.ref = UpsRef{unit.id, unit.hardware, unit.revision};
+  request.now = now;
+  request.grant.ref = AuthorityRef::parse("bench-authority").value();
+  request.grant.scope = GrantScope::BypassTransfer;
+  request.grant.granted_by = AuthorityRef::parse("facility-ops").value();
+  request.grant.issued_at = now;
+  request.grant.expires_at = Tick{1000000000};
+  return engine.issue_grant(request).status();
+}
+
+/// A folder of this run alone. It is removed however the run ends.
+class RunFolder {
+ public:
+  RunFolder() {
+    std::random_device random;
+    for (int attempt = 0; attempt < 100 && path_.empty(); ++attempt) {
+      std::error_code error;
+      const std::filesystem::path candidate =
+          std::filesystem::temp_directory_path() /
+          ("ups-control-bench-" + std::to_string(random()) + "-" + std::to_string(random()));
+      if (std::filesystem::create_directory(candidate, error)) {
+        path_ = candidate;
+      }
+    }
+  }
+  ~RunFolder() { (void)remove(); }
+  RunFolder(const RunFolder&) = delete;
+  RunFolder& operator=(const RunFolder&) = delete;
+
+  const std::filesystem::path& path() const { return path_; }
+  /// Removes the folder with everything in it; false when something is left.
+  bool remove() {
+    std::error_code error;
+    if (!path_.empty()) {
+      std::filesystem::remove_all(path_, error);
+    }
+    return !error;
+  }
+
+ private:
+  std::filesystem::path path_;
+};
+
 void report(const std::vector<Measurement>& measurements) {
   std::cout << "\n";
   for (const Measurement& measurement : measurements) {
@@ -94,19 +160,22 @@ void report(const std::vector<Measurement>& measurements) {
 int main(int argc, char** argv) {
   int repetitions = kDefaultRepetitions;
   if (argc > 1) {
-    repetitions = std::atoi(argv[1]);
+    const std::string_view text = argv[1];
+    const char* const end = text.data() + text.size();
+    const std::from_chars_result parsed = std::from_chars(text.data(), end, repetitions);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) {
+      repetitions = 0;
+    }
   }
-  if (repetitions <= 0) {
+  if (repetitions <= 0 || argc > 2) {
     std::cerr << "usage: ups_control_bench [repetitions]\n";
     return 1;
   }
 
-  const std::filesystem::path root = std::filesystem::temp_directory_path() / "ups-control-bench";
-  std::error_code error;
-  std::filesystem::remove_all(root, error);
-  std::filesystem::create_directories(root, error);
-  if (error) {
-    std::cerr << "error: could not create the benchmark directory: " << error.message() << "\n";
+  RunFolder folder;
+  const std::filesystem::path& root = folder.path();
+  if (root.empty()) {
+    std::cerr << "error: could not create the benchmark directory\n";
     return 1;
   }
 
@@ -201,18 +270,9 @@ int main(int argc, char** argv) {
       std::cerr << "error: could not record the benchmark observation\n";
       return 1;
     }
-    IssueGrantRequest grant_request;
-    grant_request.authority = context;
-    const UpsRecord ready = (*engine->units()).front();
-    grant_request.ref = UpsRef{ready.id, ready.hardware, ready.revision};
-    grant_request.now = now;
-    grant_request.grant.ref = AuthorityRef::parse("bench-authority").value();
-    grant_request.grant.scope = GrantScope::BypassTransfer;
-    grant_request.grant.granted_by = AuthorityRef::parse("facility-ops").value();
-    grant_request.grant.issued_at = now;
-    grant_request.grant.expires_at = Tick{1000000000};
-    if (!engine->issue_grant(grant_request).ok()) {
-      std::cerr << "error: could not issue the benchmark grant\n";
+    if (!bind_workload_obligation(*engine, context, now).ok() ||
+        !issue_workload_grant(*engine, context, now).ok()) {
+      std::cerr << "error: could not bind the benchmark obligation and grant\n";
       return 1;
     }
     engine->close();
@@ -278,6 +338,12 @@ int main(int argc, char** argv) {
     registration.policy.max_evidence_age = TickSpan{100000000};
     if (!engine->register_ups(registration).ok()) {
       std::cerr << "error: could not register the benchmark unit\n";
+      return 1;
+    }
+
+    if (!bind_workload_obligation(*engine, context, now).ok() ||
+        !issue_workload_grant(*engine, context, now).ok()) {
+      std::cerr << "error: could not bind the benchmark obligation and grant\n";
       return 1;
     }
 
@@ -374,18 +440,9 @@ int main(int argc, char** argv) {
       std::cerr << "error: could not record the benchmark observation\n";
       return 1;
     }
-    IssueGrantRequest grant_request;
-    grant_request.authority = context;
-    const UpsRecord ready = (*engine->units()).front();
-    grant_request.ref = UpsRef{ready.id, ready.hardware, ready.revision};
-    grant_request.now = now;
-    grant_request.grant.ref = AuthorityRef::parse("bench-authority").value();
-    grant_request.grant.scope = GrantScope::BypassTransfer;
-    grant_request.grant.granted_by = AuthorityRef::parse("facility-ops").value();
-    grant_request.grant.issued_at = now;
-    grant_request.grant.expires_at = Tick{1000000000};
-    if (!engine->issue_grant(grant_request).ok()) {
-      std::cerr << "error: could not issue the benchmark grant\n";
+    if (!bind_workload_obligation(*engine, context, now).ok() ||
+        !issue_workload_grant(*engine, context, now).ok()) {
+      std::cerr << "error: could not bind the benchmark obligation and grant\n";
       return 1;
     }
 
@@ -463,7 +520,7 @@ int main(int argc, char** argv) {
         std::cerr << "error: could not abandon the benchmark attempt\n";
         return 1;
       }
-      scaffolding_nanos += now_nanos() - scaffolding_start;
+      scaffolding_nanos += (now_nanos() - scaffolding_start) - (submitted_end - submitted_start);
     }
     engine->close();
 
@@ -499,10 +556,15 @@ int main(int argc, char** argv) {
   const std::uint64_t residue_before = static_cast<std::uint64_t>(
       std::distance(std::filesystem::recursive_directory_iterator(root),
                     std::filesystem::recursive_directory_iterator()));
-  std::filesystem::remove_all(root, error);
+  const bool clean = folder.remove();
   std::cout << "\ncleanup=removed_" << residue_before << "_files\n";
-  std::cout << "cleanup_state=" << (std::filesystem::exists(root) ? "residue" : "clean") << "\n";
+  std::cout << "cleanup_state=" << (clean ? "clean" : "residue") << "\n";
   std::cout << "device_evidence=SYNTHETIC (deterministic adapter; no hardware was used)\n";
   std::cout << "hardware_validation=UNSUPPORTED (no UPS hardware is attached to this host)\n";
-  return 0;
+  std::cout.flush();
+  if (!std::cout) {
+    std::cerr << "error: the results could not be written\n";
+    return 1;
+  }
+  return clean ? 0 : 1;
 }

@@ -1,11 +1,13 @@
 #include "ups_control/engine.hpp"
 
 #include <algorithm>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -47,16 +49,6 @@ std::uint64_t plan_digest(const ControlCommand& command) {
   return digest.value();
 }
 
-/// Appends one attempt to the bounded journal.
-///
-/// Eviction from the front also drops every idempotency binding that named an
-/// evicted attempt. Leaving an orphaned binding behind would make the state fail
-/// its own structural validation, because a binding must always name an attempt
-/// that is still in the journal. The observable consequence is exactly the
-/// documented one: an evicted key stops being recognized, so a retry carrying it
-/// is treated as a new request and is then refused by the ordinary staleness
-/// checks rather than silently re-applied.
-
 /// Everything one read path needs, captured under the mutex so that the path can
 /// then compute on an immutable snapshot with no lock held.
 struct ReadView {
@@ -73,21 +65,40 @@ struct ReadView {
   StoreInfo store;
 };
 
-void append_attempt(UpsState& state, const AttemptRecord& record, const ResourceLimits& limits) {
+/// Appends one attempt to the bounded journal.
+///
+/// The oldest resolved attempt is evicted first. An unresolved attempt is never
+/// evicted: it holds the gate of its unit, and a journal without it would leave a
+/// command that may have reached a device unexplained.
+///
+/// Eviction also drops every idempotency binding that named an evicted attempt.
+/// Leaving an orphaned binding behind would make the state fail its own structural
+/// validation, because a binding must always name an attempt that is still in the
+/// journal. The observable consequence is exactly the documented one: an evicted
+/// key stops being recognized, so a retry carrying it is treated as a new request
+/// and is then refused by the ordinary staleness checks rather than silently
+/// re-applied.
+Status append_attempt(UpsState& state, const AttemptRecord& record, const ResourceLimits& limits) {
   state.attempts.push_back(record);
-  if (state.attempts.size() <= limits.max_attempt_journal) {
-    return;
-  }
   while (state.attempts.size() > limits.max_attempt_journal) {
-    state.attempts.erase(state.attempts.begin());
+    const auto newest = state.attempts.end() - 1;
+    const auto evicted = std::find_if(
+        state.attempts.begin(), newest,
+        [](const AttemptRecord& candidate) { return is_terminal(candidate.phase); });
+    if (evicted == newest) {
+      return Status::error(StatusCode::LimitExceeded,
+                           "the attempt journal is bounded to " +
+                               std::to_string(limits.max_attempt_journal) +
+                               " attempts and every one of them is unresolved");
+    }
+    const AttemptId gone = evicted->id;
+    state.attempts.erase(evicted);
+    state.idempotency.erase(
+        std::remove_if(state.idempotency.begin(), state.idempotency.end(),
+                       [gone](const IdempotencyEntry& entry) { return entry.attempt == gone; }),
+        state.idempotency.end());
   }
-  const AttemptId oldest = state.attempts.front().id;
-  state.idempotency.erase(
-      std::remove_if(state.idempotency.begin(), state.idempotency.end(),
-                     [oldest](const IdempotencyEntry& entry) {
-                       return entry.attempt.value() < oldest.value();
-                     }),
-      state.idempotency.end());
+  return Status::success();
 }
 
 void bind_idempotency(UpsState& state, const IdempotencyEntry& entry,
@@ -104,6 +115,93 @@ void bind_idempotency(UpsState& state, const IdempotencyEntry& entry,
   while (state.idempotency.size() > limits.max_idempotency_records) {
     state.idempotency.erase(state.idempotency.begin());
   }
+}
+
+/// Text that comes from an adapter or is composed here, in the form the store
+/// keeps: valid UTF-8 without control characters, cut at a character boundary.
+std::string bounded(std::string_view text, const ResourceLimits& limits) {
+  if (validate_label(text, limits.max_detail_bytes).ok()) {
+    return std::string(text);
+  }
+  std::string kept;
+  for (std::size_t index = 0; index < text.size();) {
+    std::size_t length = 1;
+    while (length < 4 && !validate_label(text.substr(index, length), 4).ok()) {
+      ++length;
+    }
+    std::string_view piece = text.substr(index, length);
+    if (validate_label(piece, 4).ok()) {
+      index += piece.size();
+    } else {
+      piece = "?";
+      ++index;
+    }
+    if (kept.size() + piece.size() > limits.max_detail_bytes) {
+      break;
+    }
+    kept += piece;
+  }
+  return kept;
+}
+
+/// The instant a later observation has to be newer than to say anything about the
+/// effect of the attempt.
+Tick effect_reference(const AttemptRecord& attempt) noexcept {
+  return attempt.acknowledged_at.value() > 0 ? attempt.acknowledged_at : attempt.submitted_at;
+}
+
+/// The last command of a unit that was handed to an adapter and is still in the
+/// journal.
+const AttemptRecord* last_issued(const UpsState& state, const UpsId& ups) noexcept {
+  for (auto attempt = state.attempts.rbegin(); attempt != state.attempts.rend(); ++attempt) {
+    if (attempt->ups == ups && attempt->phase != AttemptPhase::Refused) {
+      return &*attempt;
+    }
+  }
+  return nullptr;
+}
+
+/// What an observation without contradictions shows about the effect of a command.
+ObservedOutcome observed_outcome(CommandKind command, const ObservationRecord& observation) {
+  if (command_family(command) == CommandFamily::Capability) {
+    Bool3 shown = observation.fault_present;
+    if (command == CommandKind::EnableRecharge || command == CommandKind::DisableRecharge) {
+      shown = observation.capability.recharge_enabled;
+    } else if (command == CommandKind::EnableDischarge || command == CommandKind::DisableDischarge) {
+      shown = observation.capability.discharge_enabled;
+    }
+    if (shown == Bool3::Unknown) {
+      return ObservedOutcome::Unavailable;
+    }
+    return capability_effect_matches(command, shown) ? ObservedOutcome::MatchesTarget
+                                                     : ObservedOutcome::DifferentState;
+  }
+  if (observation.operating == OperatingState::Unknown) {
+    return ObservedOutcome::Unavailable;
+  }
+  const std::vector<OperatingState> accepted = accepted_effect_states(command);
+  return std::find(accepted.begin(), accepted.end(), observation.operating) != accepted.end()
+             ? ObservedOutcome::MatchesTarget
+             : ObservedOutcome::DifferentState;
+}
+
+/// Refuses a duration above the configured bound where it comes in. The shared
+/// validators do not ask, so that a stored longer duration stays readable.
+Status check_span(TickSpan span, const char* what, const ResourceLimits& limits) {
+  if (span.value() > limits.max_tick_span) {
+    return Status::error(StatusCode::LimitExceeded,
+                         std::string(what) + " of " + std::to_string(span.value()) +
+                             " ticks exceeds the limit of " + std::to_string(limits.max_tick_span));
+  }
+  return Status::success();
+}
+
+Status check_policy_spans(const ReservePolicy& policy, const ResourceLimits& limits) {
+  const Status age = check_span(policy.max_evidence_age, "the evidence age", limits);
+  if (!age.ok()) {
+    return age;
+  }
+  return check_span(policy.max_future_skew, "the future skew", limits);
 }
 
 }  // namespace
@@ -172,6 +270,13 @@ struct UpsControlEngine::Impl {
   /// Records that this session established the unit's state basis.
   void confirm(const UpsId& id) { confirmed.insert(id.value()); }
 
+  /// The published record of a unit with the basis every read path reports.
+  UpsRecord reported(const UpsId& id) const {
+    UpsRecord record = *find_ups(*state, id);
+    record.basis = detail::reported_basis(record, is_confirmed(id));
+    return record;
+  }
+
   /// Common tail of every mutation: advance the generation, stamp the update
   /// instant, record the commit, and publish durably. Nothing is published in
   /// memory unless the durable commit succeeded.
@@ -220,10 +325,24 @@ namespace {
 /// single-device ordering gate: a terminal attempt is never reopened.
 void apply_acknowledgement(AttemptRecord& record, AckOutcome outcome, const std::string& detail,
                            Tick now, const ResourceLimits& limits) {
+  if (outcome == AckOutcome::None) {
+    outcome = AckOutcome::NoResponse;
+  }
+  if (outcome == AckOutcome::NoResponse && record.ack != AckOutcome::None) {
+    // A missing answer takes nothing back that was recorded in the meantime.
+    return;
+  }
+  if (record.phase == AttemptPhase::Verified && outcome != AckOutcome::Accepted) {
+    // The effect was verified while the adapter call was in flight, without an
+    // acknowledgement. The late answer is kept as what it is, a detail.
+    record.ack_detail =
+        bounded(std::string("answered ") + to_string(outcome) + " after the effect was verified: " +
+                    detail,
+                limits);
+    return;
+  }
   record.ack = outcome;
-  record.ack_detail = detail.size() > limits.max_detail_bytes
-                          ? detail.substr(0, limits.max_detail_bytes)
-                          : detail;
+  record.ack_detail = bounded(detail, limits);
   if (is_terminal(record.phase)) {
     // The operator resolved the attempt while the adapter call was in flight. The
     // terminal phase wins; the acknowledgement is still recorded so the fact that
@@ -232,8 +351,17 @@ void apply_acknowledgement(AttemptRecord& record, AckOutcome outcome, const std:
   }
   switch (outcome) {
     case AckOutcome::Accepted:
-      record.phase = AttemptPhase::Acknowledged;
       record.acknowledged_at = now;
+      if (record.phase == AttemptPhase::Observed && record.observed_at.value() > now.value()) {
+        break;
+      }
+      // Telemetry recorded while the adapter call was in flight is not newer than
+      // the acknowledgement, so it is not an observation of the effect.
+      record.phase = AttemptPhase::Acknowledged;
+      record.observed = ObservedOutcome::None;
+      record.observed_at = Tick{};
+      record.observed_state = OperatingState::Unknown;
+      record.observed_capability = CapabilityObservation{};
       break;
     case AckOutcome::Rejected:
     case AckOutcome::Malformed:
@@ -248,7 +376,9 @@ void apply_acknowledgement(AttemptRecord& record, AckOutcome outcome, const std:
       break;
     case AckOutcome::NoResponse:
     case AckOutcome::None:
-      record.phase = AttemptPhase::Issued;
+      if (record.phase == AttemptPhase::Planned) {
+        record.phase = AttemptPhase::Issued;
+      }
       record.terminal_detail =
           "the adapter returned no response; the attempt stays unresolved because the device may "
           "have acted, and it is never reissued";
@@ -256,8 +386,19 @@ void apply_acknowledgement(AttemptRecord& record, AckOutcome outcome, const std:
   }
 }
 
-std::string bounded(const std::string& text, const ResourceLimits& limits) {
-  return text.size() > limits.max_detail_bytes ? text.substr(0, limits.max_detail_bytes) : text;
+/// The outcome an adapter returned, or \c Malformed for a value that is none of the
+/// documented ones.
+AckOutcome documented_outcome(AckOutcome outcome) noexcept {
+  switch (outcome) {
+    case AckOutcome::None:
+    case AckOutcome::Accepted:
+    case AckOutcome::Rejected:
+    case AckOutcome::Unsupported:
+    case AckOutcome::NoResponse:
+    case AckOutcome::Malformed:
+      return outcome;
+  }
+  return AckOutcome::Malformed;
 }
 
 }  // namespace
@@ -406,6 +547,10 @@ Result<UpsRecord> UpsControlEngine::register_ups(const RegisterUpsRequest& reque
   if (!status.ok()) {
     return status;
   }
+  status = check_policy_spans(request.policy, impl.limits);
+  if (!status.ok()) {
+    return status;
+  }
 
   std::lock_guard<std::mutex> guard(impl.mutex);
   const Status mutable_status = impl.ensure_mutable();
@@ -517,7 +662,7 @@ Result<UpsRecord> UpsControlEngine::set_lifecycle(const SetLifecycleRequest& req
   if (!status.ok()) {
     return status;
   }
-  return *find_ups(*impl.state, request.ref.ups);
+  return impl.reported(request.ref.ups);
 }
 
 Result<UpsRecord> UpsControlEngine::adopt_operating_state(const AdoptOperatingStateRequest& request) {
@@ -587,6 +732,10 @@ Result<UpsRecord> UpsControlEngine::set_reserve_policy(const SetReservePolicyReq
   if (!valid.ok()) {
     return valid;
   }
+  const Status spans = check_policy_spans(request.policy, impl.limits);
+  if (!spans.ok()) {
+    return spans;
+  }
   if (!is_valid_instant(request.now)) {
     return Status::error(StatusCode::InvalidArgument, "a policy change requires a positive instant");
   }
@@ -619,7 +768,7 @@ Result<UpsRecord> UpsControlEngine::set_reserve_policy(const SetReservePolicyReq
   if (!status.ok()) {
     return status;
   }
-  return *find_ups(*impl.state, request.ref.ups);
+  return impl.reported(request.ref.ups);
 }
 
 // ---------------------------------------------------------------------------
@@ -715,11 +864,18 @@ Result<AuthorityGrant> UpsControlEngine::issue_grant(const IssueGrantRequest& re
                          "issuing a grant cites a superseded generation or revision");
   }
   const AuthorityGrant* existing = find_grant(*current, grant.ref);
-  if (existing != nullptr && !existing->revoked_at.has_value()) {
+  // A grant that a handoff fenced or whose window lapsed is not in force; it is
+  // re-issued under its own reference like a revoked one.
+  if (existing != nullptr && !existing->revoked_at.has_value() &&
+      existing->epoch == impl.state->epoch && existing->incarnation == impl.state->incarnation &&
+      !(existing->expires_at.has_value() &&
+        request.now.value() >= existing->expires_at->value())) {
     return Status::error(StatusCode::AlreadyExists,
                          "grant '" + grant.ref.value() +
                              "' is already in force; a live grant is never silently replaced");
   }
+  grant.revoked_by.reset();
+  grant.revoked_at.reset();
   grant.revision = GrantRevision{existing == nullptr ? 1 : existing->revision.value() + 1};
 
   UpsState next = *impl.state;
@@ -912,6 +1068,10 @@ Result<ProtectedLoadObligation> UpsControlEngine::release_obligation(
       !(request.authority.incarnation == impl.state->incarnation)) {
     return Status::error(StatusCode::StaleAuthority, "releasing an obligation cites stale authority");
   }
+  if (!(current->hardware == request.ref.hardware) || !(current->revision == request.ref.revision)) {
+    return Status::error(StatusCode::StaleSourceGeneration,
+                         "releasing an obligation cites a superseded generation or revision");
+  }
   const ProtectedLoadObligation* existing = find_obligation(*current, request.obligation);
   if (existing == nullptr) {
     return Status::error(StatusCode::NotFound,
@@ -929,7 +1089,7 @@ Result<ProtectedLoadObligation> UpsControlEngine::release_obligation(
     return Status::error(StatusCode::Conflict,
                          "obligation '" + request.obligation.value() + "' is already released");
   }
-  if (request.outcome == ObligationState::Active) {
+  if (request.outcome != ObligationState::Released && request.outcome != ObligationState::Suspended) {
     return Status::error(StatusCode::InvalidArgument,
                          "a release either releases or suspends a binding; it never reinstates one");
   }
@@ -1008,6 +1168,12 @@ Result<ObservationRecord> UpsControlEngine::record_telemetry(const RecordTelemet
                              std::to_string(request.ref.hardware.value()) + " but the unit is at " +
                              std::to_string(current->hardware.value()));
   }
+  if (!(current->revision == request.ref.revision)) {
+    return Status::error(StatusCode::StaleSourceGeneration,
+                         "recording telemetry cites revision " +
+                             std::to_string(request.ref.revision.value()) + " but the unit is at " +
+                             std::to_string(current->revision.value()));
+  }
   if (current->observation.has_value()) {
     const ObservationRecord& previous = current->observation.value();
     if (report.observed_at.value() < previous.observed_at.value()) {
@@ -1049,6 +1215,7 @@ Result<ObservationRecord> UpsControlEngine::record_telemetry(const RecordTelemet
   UpsState next = *impl.state;
   UpsRecord* unit = find_ups(next, request.ref.ups);
   unit->revision = StateRevision{unit->revision.value() + 1};
+  bool basis_established = false;
 
   if (!contradictions.empty()) {
     std::string detail;
@@ -1068,8 +1235,16 @@ Result<ObservationRecord> UpsControlEngine::record_telemetry(const RecordTelemet
       unit->state_since = report.observed_at;
     }
     unit->operating = report.operating;
-    unit->basis = StateBasis::Observed;
     unit->observation = record;
+    // After a command whose effect was never verified, only an observation newer
+    // than that command says what state the device is in now.
+    const AttemptRecord* command =
+        unit->basis == StateBasis::CommandedUnverified ? last_issued(next, unit->id) : nullptr;
+    basis_established =
+        command == nullptr || record.observed_at.value() > effect_reference(*command).value();
+    if (basis_established) {
+      unit->basis = StateBasis::Observed;
+    }
   }
 
   // Advance an unresolved attempt to the observed stage. An observation of the
@@ -1078,32 +1253,13 @@ Result<ObservationRecord> UpsControlEngine::record_telemetry(const RecordTelemet
   if (unit->in_flight.has_value()) {
     AttemptRecord* attempt = find_attempt(next, unit->in_flight.value());
     if (attempt != nullptr && !is_terminal(attempt->phase)) {
-      const Tick reference = attempt->acknowledged_at.value() > 0 ? attempt->acknowledged_at
-                                                                  : attempt->submitted_at;
-      if (record.observed_at.value() > reference.value()) {
+      if (record.observed_at.value() > effect_reference(*attempt).value()) {
         attempt->phase = AttemptPhase::Observed;
         attempt->observed_at = record.observed_at;
         attempt->observed_state = record.operating;
         attempt->observed_capability = record.capability;
-        if (record.contradictory) {
-          attempt->observed = ObservedOutcome::Contradictory;
-        } else if (record.operating == OperatingState::Unknown) {
-          attempt->observed = ObservedOutcome::Unavailable;
-        } else {
-          bool matches = false;
-          for (const OperatingState candidate : accepted_effect_states(attempt->command)) {
-            if (candidate == record.operating) {
-              matches = true;
-              break;
-            }
-          }
-          if (command_family(attempt->command) == CommandFamily::Capability) {
-            attempt->observed = ObservedOutcome::DifferentState;
-          } else {
-            attempt->observed = matches ? ObservedOutcome::MatchesTarget
-                                        : ObservedOutcome::DifferentState;
-          }
-        }
+        attempt->observed = record.contradictory ? ObservedOutcome::Contradictory
+                                                 : observed_outcome(attempt->command, record);
       }
     }
   }
@@ -1113,7 +1269,9 @@ Result<ObservationRecord> UpsControlEngine::record_telemetry(const RecordTelemet
   if (!status.ok()) {
     return status;
   }
-  impl.confirm(request.ref.ups);
+  if (basis_established) {
+    impl.confirm(request.ref.ups);
+  }
   const UpsRecord* stored = find_ups(*impl.state, request.ref.ups);
   if (stored == nullptr || !stored->observation.has_value()) {
     return Status::error(StatusCode::InvariantViolation, "the recorded observation vanished");
@@ -1130,6 +1288,7 @@ Result<TransitionEvaluation> UpsControlEngine::evaluate(const ControlCommand& co
   std::shared_ptr<const UpsState> snapshot;
   bool revalidated = false;
   bool adapter_bound = false;
+  bool basis_confirmed = false;
   std::uint32_t mask = 0;
   AdapterId adapter;
   {
@@ -1141,11 +1300,17 @@ Result<TransitionEvaluation> UpsControlEngine::evaluate(const ControlCommand& co
     snapshot = impl.state;
     revalidated = impl.lifecycle == EngineLifecycle::Revalidated;
     adapter_bound = impl.adapter != nullptr;
+    basis_confirmed = impl.is_confirmed(command.ref.ups);
     mask = impl.adapter_capabilities.supported_commands;
     adapter = impl.adapter_capabilities.id;
   }
   if (!is_valid_instant(command.now)) {
     return Status::error(StatusCode::InvalidArgument, "evaluation requires a positive instant");
+  }
+  const Status dwell = check_span(command.parameters.verification_dwell, "the verification dwell",
+                                  impl.limits);
+  if (!dwell.ok()) {
+    return dwell;
   }
   detail::EvaluationInputs inputs;
   inputs.state = snapshot.get();
@@ -1156,8 +1321,7 @@ Result<TransitionEvaluation> UpsControlEngine::evaluate(const ControlCommand& co
   inputs.adapter_bound = adapter_bound;
   inputs.adapter_supported_commands = mask;
   inputs.adapter = adapter;
-  inputs.basis_confirmed =
-      find_ups(*snapshot, command.ref.ups) != nullptr && impl.is_confirmed(command.ref.ups);
+  inputs.basis_confirmed = basis_confirmed;
   const Result<EvaluationReport> report = detail::evaluate_transition(inputs);
   if (!report.ok()) {
     return report.status();
@@ -1377,8 +1541,8 @@ Result<std::vector<AttemptRecord>> UpsControlEngine::history(const HistoryQuery&
   }
   const std::size_t limit = std::min(query.limit, impl.limits.max_history_results);
   std::vector<AttemptRecord> results;
-  for (auto iterator = view.state->attempts.rbegin(); iterator != view.state->attempts.rend();
-       ++iterator) {
+  for (auto iterator = view.state->attempts.rbegin();
+       iterator != view.state->attempts.rend() && results.size() < limit; ++iterator) {
     if (query.ups.has_value() && !(iterator->ups == query.ups.value())) {
       continue;
     }
@@ -1386,9 +1550,6 @@ Result<std::vector<AttemptRecord>> UpsControlEngine::history(const HistoryQuery&
       continue;
     }
     results.push_back(*iterator);
-    if (results.size() >= limit) {
-      break;
-    }
   }
   return results;
 }
@@ -1453,10 +1614,21 @@ Result<AttemptRecord> UpsControlEngine::submit(const ControlCommand& command) {
   if (!is_valid_instant(command.now)) {
     return Status::error(StatusCode::InvalidArgument, "a control request requires a positive instant");
   }
+  const Status key_shape =
+      validate_identifier(command.key.value(), impl.limits.max_idempotency_key_bytes);
+  if (!key_shape.ok()) {
+    return Status::error(key_shape.code(), "idempotency key: " + key_shape.message());
+  }
+  const Status dwell = check_span(command.parameters.verification_dwell, "the verification dwell",
+                                  impl.limits);
+  if (!dwell.ok()) {
+    return dwell;
+  }
   const std::uint64_t digest = plan_digest(command);
 
   AdapterPlan plan;
   AttemptId reserved;
+  std::shared_ptr<UpsAdapter> adapter;
   {
     std::lock_guard<std::mutex> guard(impl.mutex);
     const Status mutable_status = impl.ensure_mutable();
@@ -1477,6 +1649,13 @@ Result<AttemptRecord> UpsControlEngine::submit(const ControlCommand& command) {
                            "idempotency key '" + command.key.value() +
                                "' is already bound to a different request; the same key never "
                                "describes two intents");
+    }
+
+    // The journal names registered units only, so a request for any other unit is
+    // refused without a record.
+    if (find_ups(current, command.ref.ups) == nullptr) {
+      return Status::error(status_code_of(RefusalCode::UnknownUps),
+                           "no unit '" + command.ref.ups.value() + "' is registered");
     }
 
     detail::EvaluationInputs inputs;
@@ -1518,9 +1697,12 @@ Result<AttemptRecord> UpsControlEngine::submit(const ControlCommand& command) {
 
     if (!report.allowed) {
       record.phase = AttemptPhase::Refused;
-      record.refusal = RefusalRecord{report.primary, report.primary_detail};
-      record.terminal_detail = report.primary_detail;
-      append_attempt(next, record, impl.limits);
+      record.refusal = RefusalRecord{report.primary, bounded(report.primary_detail, impl.limits)};
+      record.terminal_detail = record.refusal->detail;
+      const Status appended = append_attempt(next, record, impl.limits);
+      if (!appended.ok()) {
+        return appended;
+      }
       IdempotencyEntry entry;
       entry.key = command.key;
       entry.attempt = id;
@@ -1542,7 +1724,10 @@ Result<AttemptRecord> UpsControlEngine::submit(const ControlCommand& command) {
     }
     unit->in_flight = id;
     record.phase = AttemptPhase::Planned;
-    append_attempt(next, record, impl.limits);
+    const Status appended = append_attempt(next, record, impl.limits);
+    if (!appended.ok()) {
+      return appended;
+    }
     IdempotencyEntry entry;
     entry.key = command.key;
     entry.attempt = id;
@@ -1563,13 +1748,24 @@ Result<AttemptRecord> UpsControlEngine::submit(const ControlCommand& command) {
     plan.attempt = id;
     plan.command = command.kind;
     plan.issued_at = command.now;
+    adapter = impl.adapter;
   }
 
   // The adapter runs with no internal lock held. Nothing here is interpreted as an
-  // effect: the result is an acknowledgement only.
+  // effect: the result is an acknowledgement only. An adapter that throws gave no
+  // answer: the device may have acted all the same.
   AdapterIssueResult issue;
-  if (impl.adapter != nullptr) {
-    issue = impl.adapter->issue(plan);
+  if (adapter != nullptr) {
+    try {
+      issue = adapter->issue(plan);
+      issue.outcome = documented_outcome(issue.outcome);
+    } catch (const std::exception& error) {
+      issue.outcome = AckOutcome::NoResponse;
+      issue.detail = std::string("the adapter threw: ") + error.what();
+    } catch (...) {
+      issue.outcome = AckOutcome::NoResponse;
+      issue.detail = "the adapter threw";
+    }
   } else {
     issue.outcome = AckOutcome::NoResponse;
     issue.detail = "no adapter is bound";
@@ -1589,7 +1785,10 @@ Result<AttemptRecord> UpsControlEngine::submit(const ControlCommand& command) {
   const bool was_terminal = is_terminal(stored->phase);
   const UpsId ups = stored->ups;
   const StateRevision revision = stored->planned_revision;
-  apply_acknowledgement(*stored, issue.outcome, issue.detail, plan.issued_at, impl.limits);
+  // Another thread may have committed at a later instant while the adapter worked.
+  // The acknowledgement is recorded after that commit, never lost to it.
+  const Tick answered_at{std::max(plan.issued_at.value(), next.updated_at.value())};
+  apply_acknowledgement(*stored, issue.outcome, issue.detail, answered_at, impl.limits);
   if (!was_terminal && is_terminal(stored->phase) && stored->phase != AttemptPhase::Verified) {
     UpsRecord* unit = find_ups(next, ups);
     if (unit != nullptr && unit->in_flight.has_value() && unit->in_flight.value() == reserved) {
@@ -1602,7 +1801,7 @@ Result<AttemptRecord> UpsControlEngine::submit(const ControlCommand& command) {
   const OperationKind operation = stored->phase == AttemptPhase::Failed
                                       ? OperationKind::AttemptFailed
                                       : OperationKind::AttemptAcknowledged;
-  const Status status = impl.publish(next, plan.issued_at, operation, ups, revision,
+  const Status status = impl.publish(next, answered_at, operation, ups, revision,
                                 stored->key, reserved);
   if (!status.ok()) {
     return status;
@@ -1618,6 +1817,10 @@ Result<AttemptRecord> UpsControlEngine::acknowledge(const AcknowledgeRequest& re
   }
   if (!is_valid_instant(request.now)) {
     return Status::error(StatusCode::InvalidArgument, "an acknowledgement requires a positive instant");
+  }
+  if (request.outcome == AckOutcome::None || documented_outcome(request.outcome) != request.outcome) {
+    return Status::error(StatusCode::InvalidArgument,
+                         "an acknowledgement must state one of the documented outcomes");
   }
   std::lock_guard<std::mutex> guard(impl.mutex);
   const Status mutable_status = impl.ensure_mutable();
@@ -1644,6 +1847,11 @@ Result<AttemptRecord> UpsControlEngine::acknowledge(const AcknowledgeRequest& re
     return Status::error(StatusCode::AttemptStateConflict,
                          "the attempt is past the stage at which an acknowledgement may be recorded");
   }
+  if (stored->phase == AttemptPhase::Acknowledged && request.outcome == AckOutcome::NoResponse) {
+    return Status::error(StatusCode::AttemptStateConflict,
+                         "the attempt is already acknowledged; a missing response does not take an "
+                         "acknowledgement back");
+  }
   const UpsId ups = stored->ups;
   const StateRevision revision = stored->planned_revision;
   const IdempotencyKey key = stored->key;
@@ -1657,8 +1865,10 @@ Result<AttemptRecord> UpsControlEngine::acknowledge(const AcknowledgeRequest& re
       unit->basis = StateBasis::CommandedUnverified;
     }
   }
-  status = impl.publish(next, request.now, OperationKind::AttemptAcknowledged, ups, revision, key,
-                   request.attempt);
+  const OperationKind operation = stored->phase == AttemptPhase::Failed
+                                      ? OperationKind::AttemptFailed
+                                      : OperationKind::AttemptAcknowledged;
+  status = impl.publish(next, request.now, operation, ups, revision, key, request.attempt);
   if (!status.ok()) {
     return status;
   }
@@ -1678,6 +1888,11 @@ Result<AttemptRecord> UpsControlEngine::verify(const VerifyRequest& request) {
   if (!(request.authority.epoch == impl.state->epoch) ||
       !(request.authority.incarnation == impl.state->incarnation)) {
     return Status::error(StatusCode::StaleAuthority, "the verification cites stale authority");
+  }
+  if (impl.lifecycle != EngineLifecycle::Revalidated) {
+    return Status::error(StatusCode::NotRevalidated,
+                         "the store has been recovered and not revalidated, so no recorded "
+                         "observation may verify an effect");
   }
   if (!impl.state->revalidated_at.is_zero() &&
       impl.state->revalidated_at.value() > request.now.value()) {
@@ -1709,12 +1924,18 @@ Result<AttemptRecord> UpsControlEngine::verify(const VerifyRequest& request) {
   }
   const ObservationRecord observation = unit->observation.value();
   std::string detail;
-  const VerificationVerdict verdict =
+  VerificationVerdict verdict =
       verify_attempt(*stored, observation, request.now, default_verification_freshness(), detail);
+  if (stored->observed == ObservedOutcome::None && verdict != VerificationVerdict::Indeterminate) {
+    // Telemetry newer than the acknowledgement leaves its outcome in the attempt when
+    // it is recorded. This observation was recorded before the command was planned,
+    // whatever instant it claims.
+    verdict = VerificationVerdict::Indeterminate;
+    detail = "the observation was recorded before the command was issued";
+  }
   stored->verification = verdict;
   stored->verification_detail = bounded(detail, impl.limits);
   stored->verification_rounds += 1;
-  stored->verification_evidence = observation.evidence;
   if (stored->phase == AttemptPhase::Acknowledged && observation.observed_at.value() > 0) {
     stored->phase = AttemptPhase::Observed;
     stored->observed_at = observation.observed_at;
@@ -1723,21 +1944,32 @@ Result<AttemptRecord> UpsControlEngine::verify(const VerifyRequest& request) {
   }
 
   OperationKind operation = OperationKind::AttemptObserved;
+  bool basis_verified = false;
   if (verdict == VerificationVerdict::Verified) {
     stored->phase = AttemptPhase::Verified;
+    stored->verification_evidence = observation.evidence;
+    if (stored->ack == AckOutcome::None) {
+      // The process ended between the plan and the acknowledgement.
+      stored->ack = AckOutcome::NoResponse;
+    }
     stored->verified_at = request.now;
     stored->terminal_detail = stored->verification_detail;
     unit->last_verified_at = request.now;
     unit->in_flight.reset();
-    unit->basis = StateBasis::Verified;
-    // The verified effect is adopted only when the observation is not older than
-    // the instant the current state was established. An adopted state recorded at a
-    // later instant is never rolled back by an older observation.
-    if (!(unit->operating == observation.operating) && !observation.contradictory &&
+    // The verified effect is adopted only when the observation is newer than the
+    // instant the current state was established. A state adopted after the
+    // observation was recorded is never rolled back by it, and is not verified by it.
+    if (!(unit->operating == observation.operating) &&
         observation.operating != OperatingState::Unknown &&
-        observation.observed_at.value() >= unit->state_since.value()) {
+        observation.observed_at.value() > unit->state_since.value() &&
+        is_consistent(unit->lifecycle, observation.operating)) {
       unit->state_since = observation.observed_at;
       unit->operating = observation.operating;
+      unit->revision = StateRevision{unit->revision.value() + 1};
+    }
+    basis_verified = unit->operating == observation.operating;
+    if (basis_verified) {
+      unit->basis = StateBasis::Verified;
     }
     operation = OperationKind::AttemptVerified;
   } else if (verdict == VerificationVerdict::Contradicted) {
@@ -1755,7 +1987,7 @@ Result<AttemptRecord> UpsControlEngine::verify(const VerifyRequest& request) {
   if (!status.ok()) {
     return status;
   }
-  if (operation == OperationKind::AttemptVerified) {
+  if (basis_verified) {
     impl.confirm(ups);
   }
   return *find_attempt(*impl.state, request.attempt);
@@ -1840,7 +2072,8 @@ Result<RevalidationReport> UpsControlEngine::revalidate(const RevalidateRequest&
     UpsRevalidation entry;
     entry.ups = unit.id;
     entry.revision = unit.revision;
-    entry.operating_state_recovered = unit.basis == StateBasis::Recovered;
+    entry.operating_state_recovered =
+        detail::reported_basis(unit, impl.is_confirmed(unit.id)) == StateBasis::Recovered;
     const ReserveAssessment assessment =
         evaluate_reserve(std::nullopt, unit.reserve_policy,
                          unit.observation.has_value() ? &unit.observation.value() : nullptr,

@@ -10,6 +10,7 @@
 #include <memory>
 #include <string>
 
+#include "example_store.hpp"
 #include "ups_control/engine.hpp"
 
 namespace {
@@ -26,10 +27,9 @@ int fail(const Status& status) {
 int main(int argc, char** argv) {
   const std::filesystem::path store_path =
       argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path("example-lifecycle.upsstore");
-  std::error_code error;
-  std::filesystem::remove(store_path, error);
-  std::filesystem::remove(std::filesystem::path(store_path.string() + ".g1"), error);
-  std::filesystem::remove(std::filesystem::path(store_path.string() + ".lock"), error);
+  if (const Status removed = example::remove_previous_store(store_path, "ups-a1"); !removed.ok()) {
+    return fail(removed);
+  }
 
   const Tick now{1000};
 
@@ -211,5 +211,5 @@ int main(int argc, char** argv) {
             << " attempts=" << audit.value().attempt_count << "\n";
   (void)grant;
   std::cout << "example completed\n";
-  return 0;
+  return std::cout.flush() ? 0 : 1;
 }

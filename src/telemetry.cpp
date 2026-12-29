@@ -299,6 +299,11 @@ std::vector<std::string> find_contradictions(const TelemetryReport& report) {
   const OperatingState operating = report.operating;
   const BatteryReading& battery = report.battery;
 
+  // Nothing is claimed about the electrical path, so there is nothing to contradict.
+  if (operating == OperatingState::Unknown) {
+    return found;
+  }
+
   if (report.fault_present == Bool3::True && is_protecting(operating) &&
       operating != OperatingState::OnlineBattery) {
     found.push_back(std::string("a fault is asserted while the operating state is ") +

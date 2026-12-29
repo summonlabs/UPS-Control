@@ -317,7 +317,8 @@ bool is_consistent(LifecycleState lifecycle, OperatingState operating) noexcept 
     case LifecycleState::Faulted:
       return operating != OperatingState::Retired;
   }
-  return true;
+  // No row of the table: nothing is consistent with a state that does not exist.
+  return false;
 }
 
 std::vector<OperatingState> legal_successors(OperatingState from) {

@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include "ups_control/status.hpp"
@@ -51,6 +53,16 @@ Status sync_directory(const std::filesystem::path& directory);
 /// `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)` underneath
 /// `std::filesystem::rename`; on POSIX it is `rename(2)`.
 Status atomic_replace(const std::filesystem::path& from, const std::filesystem::path& to);
+
+/// Whether anything carries this name, links included. An answer that is neither yes
+/// nor no is an error and never taken for an absent file.
+Result<bool> path_exists(const std::filesystem::path& path);
+
+/// Strict UTF-8, as every text that reaches the artifact has to be.
+bool is_utf8(std::string_view text) noexcept;
+
+/// Whether two recorded paths name the same place by the rules of this platform.
+bool same_path_text(std::string_view left, std::string_view right);
 
 Status remove_file(const std::filesystem::path& path) noexcept;
 

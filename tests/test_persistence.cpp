@@ -994,7 +994,7 @@ UC_TEST(persistence, payload_is_exactly_84_plus_path_plus_state_bytes) {
   const Result<std::vector<std::byte>> canonical =
       encode_canonical_state(*state.value(), ResourceLimits::defaults());
   UC_REQUIRE_OK(canonical);
-  UC_CHECK_MSG(std::vector<std::byte>(state_span.begin(), state_span.end()) == canonical.value(),
+  UC_CHECK_MSG(std::equal(state_span.begin(), state_span.end(), canonical.value().begin(), canonical.value().end()),
                "the state section must be exactly encode_canonical_state output");
   UC_CHECK_EQ(payload.size(),
               std::size_t{84} + path_to_utf8(store_path).size() + canonical.value().size());

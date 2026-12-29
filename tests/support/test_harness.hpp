@@ -9,6 +9,7 @@
 #include <ostream>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <typeinfo>
 #include <vector>
 
@@ -136,6 +137,12 @@ template <typename T>
   return value.status();
 }
 
+/// A copy that outlives the expression it comes from.
+template <typename T>
+std::decay_t<T> kept(const T& value) {
+  return value;
+}
+
 int run_all(int argc, char** argv);
 
 }  // namespace uc_test
@@ -162,8 +169,9 @@ int run_all(int argc, char** argv);
 
 #define UC_CHECK_EQ(left, right)                                                   \
   do {                                                                             \
-    const auto& uc_left_value = (left);                                            \
-    const auto& uc_right_value = (right);                                          \
+    /* Copies: a member of a temporary would be gone after this line. */           \
+    const auto uc_left_value = ::uc_test::kept(left);                              \
+    const auto uc_right_value = ::uc_test::kept(right);                            \
     if (!(uc_left_value == uc_right_value)) {                                      \
       ::uc_test::report_failure(__FILE__, __LINE__, #left " == " #right,           \
                                 "left=" + ::uc_test::display(uc_left_value) +      \
@@ -173,8 +181,9 @@ int run_all(int argc, char** argv);
 
 #define UC_CHECK_NE(left, right)                                                   \
   do {                                                                             \
-    const auto& uc_left_value = (left);                                            \
-    const auto& uc_right_value = (right);                                          \
+    /* Copies: a member of a temporary would be gone after this line. */           \
+    const auto uc_left_value = ::uc_test::kept(left);                              \
+    const auto uc_right_value = ::uc_test::kept(right);                            \
     if (uc_left_value == uc_right_value) {                                         \
       ::uc_test::report_failure(__FILE__, __LINE__, #left " != " #right,           \
                                 "both=" + ::uc_test::display(uc_left_value));      \

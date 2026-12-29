@@ -204,10 +204,14 @@ checked before they are written as well as before they are read:
   therefore guessable. Without that check a pre-created symbolic link at that name
   would redirect the write somewhere else.
 
-Residue from a crashed writer (`<path>.staging-*`, `<path>.head-tmp`, and any
-`<path>.g*` file other than the one the head names) is removed by the next
-read-write open and by the next successful commit. Residue removal is best effort
-and its failures are recorded, never silently ignored into a success.
+Residue from a crashed writer (`<path>.staging-<pid>-<n>`, `<path>.head-tmp`, and any
+`<path>.g<16 lowercase hex digits>` file other than the one the head names) is
+removed by the next read-write open and by the next successful commit. Files with
+other names are not the store's and are left alone. Residue removal is best effort
+and its failures are recorded in `StoreInfo::residue_failures`, never silently
+ignored into a success. A store that lost its head marker is not residue: when a
+payload later than the first generation is still there, no new store is created over
+it.
 
 ## Integrity model
 

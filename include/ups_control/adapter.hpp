@@ -92,7 +92,7 @@ class SyntheticAdapter final : public UpsAdapter {
   AdapterIssueResult issue(const AdapterPlan& plan) override;
 
   /// Number of commands this instance has issued.
-  std::uint64_t issue_count() const noexcept { return issue_count_; }
+  std::uint64_t issue_count() const noexcept;
 
  private:
   Script script_;

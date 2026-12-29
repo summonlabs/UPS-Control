@@ -30,6 +30,20 @@
 #include <thread>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <process.h>
+#include <windows.h>
+#include <tlhelp32.h>
+#else
+#include <unistd.h>
+#endif
+
 #include "ups_control/engine.hpp"
 
 namespace {
@@ -86,12 +100,53 @@ void signal_ready(const Arguments& arguments) {
   stream.flush();
 }
 
+/// The process that started this one. A probe waits for its release as long as its
+/// parent lives, and never outlives it.
+class Parent {
+ public:
+#if defined(_WIN32)
+  Parent() {
+    const HANDLE processes = ::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    for (BOOL more = ::Process32FirstW(processes, &entry); more != 0;
+         more = ::Process32NextW(processes, &entry)) {
+      if (entry.th32ProcessID == ::GetCurrentProcessId()) {
+        process_ = ::OpenProcess(SYNCHRONIZE, FALSE, entry.th32ParentProcessID);
+        break;
+      }
+    }
+    ::CloseHandle(processes);
+  }
+  ~Parent() {
+    if (process_ != nullptr) {
+      ::CloseHandle(process_);
+    }
+  }
+  bool lives() const {
+    return process_ != nullptr && ::WaitForSingleObject(process_, 0) == WAIT_TIMEOUT;
+  }
+#else
+  Parent() = default;
+  bool lives() const { return ::getppid() == process_; }
+#endif
+  Parent(const Parent&) = delete;
+  Parent& operator=(const Parent&) = delete;
+
+ private:
+#if defined(_WIN32)
+  HANDLE process_ = nullptr;
+#else
+  pid_t process_ = ::getppid();
+#endif
+};
+
 bool wait_for_release(const Arguments& arguments) {
   const std::string path = value_of(arguments, "release");
   if (path.empty()) {
     return true;
   }
-  for (int attempt = 0; attempt < 20000; ++attempt) {
+  for (const Parent parent; parent.lives();) {
     std::error_code error;
     const auto size = std::filesystem::file_size(path, error);
     if (!error && size > 0) {
@@ -99,7 +154,7 @@ bool wait_for_release(const Arguments& arguments) {
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
-  std::cerr << "probe: the release file never appeared\n";
+  std::cerr << "probe: the parent ended without a release file\n";
   return false;
 }
 

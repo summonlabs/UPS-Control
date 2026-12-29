@@ -20,7 +20,8 @@ std::uint64_t current_pid();
 /// Absolute path of the probe executable, injected by the build.
 std::string probe_path();
 
-/// Absolute path of the installed-style command line tool, injected by the build.
+/// Absolute path of the installed-style command line tool, injected by the build;
+/// empty when the tool is not built.
 std::string cli_path();
 
 /// Starts a process and returns immediately.

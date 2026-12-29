@@ -30,8 +30,9 @@ std::string join_refs(const std::vector<ObligationRef>& refs, std::size_t maximu
   return text;
 }
 
+/// The lists of an impact report are in reference order.
 bool contains(const std::vector<ObligationRef>& refs, const ObligationRef& ref) {
-  return std::find(refs.begin(), refs.end(), ref) != refs.end();
+  return std::binary_search(refs.begin(), refs.end(), ref);
 }
 
 RefusalCode reserve_refusal(const ReserveAssessment& assessment) {
@@ -110,28 +111,69 @@ const ObservationRecord* usable_observation(const UpsRecord& record, Tick now,
   return &observation;
 }
 
+/// True for a grant that covers the scope now: not revoked, not fenced, not lapsed.
+bool in_force(const AuthorityGrant& grant, GrantScope scope, const ControlContext& context,
+              Tick now) {
+  return grant.scope == scope && !grant.revoked_at.has_value() && grant.epoch == context.epoch &&
+         grant.incarnation == context.incarnation &&
+         (!grant.expires_at.has_value() || now.value() < grant.expires_at->value());
+}
+
+/// The first grant in force that explicitly denies the scope. It counts whether or
+/// not a request cites it: an authority that denies an operation is not silenced by
+/// citing another one.
+const AuthorityGrant* denial_in_force(const UpsRecord& record, GrantScope scope,
+                                      const ControlContext& context, Tick now) {
+  for (const AuthorityGrant& grant : record.grants) {
+    if (!grant.allowed && in_force(grant, scope, context, now)) {
+      return &grant;
+    }
+  }
+  return nullptr;
+}
+
+/// A grant in force is considered even when no caller cited it, so that readiness
+/// can be reported without a request.
 GrantVerdict scope_verdict(const UpsRecord& record, GrantScope scope, const ControlContext& context,
                            Tick now) {
-  GrantAssessment best;
-  best.verdict = GrantVerdict::Missing;
+  GrantVerdict verdict = GrantVerdict::Missing;
   for (const AuthorityGrant& grant : record.grants) {
-    if (grant.scope != scope) {
+    if (!in_force(grant, scope, context, now)) {
       continue;
     }
-    // A grant that is not revoked and matches the epoch is considered even when the
-    // caller did not cite it, so that readiness can be reported without a request.
-    if (grant.revoked_at.has_value()) {
-      continue;
+    if (!grant.allowed) {
+      return GrantVerdict::Denied;
     }
-    if (grant.epoch != context.epoch || grant.incarnation != context.incarnation) {
-      continue;
-    }
-    if (grant.expires_at.has_value() && now.value() >= grant.expires_at->value()) {
-      continue;
-    }
-    return grant.allowed ? GrantVerdict::Allowed : GrantVerdict::Denied;
+    verdict = GrantVerdict::Allowed;
   }
-  return best.verdict;
+  return verdict;
+}
+
+/// The whole impact: a verdict is never taken from a list that a bound has cut.
+ProtectedImpactReport whole_impact(const UpsRecord& record,
+                                   const std::optional<AuthorityRef>& release_authority, Tick now,
+                                   const ResourceLimits& limits) {
+  ResourceLimits unbounded = limits;
+  unbounded.max_obligations_at_risk = record.obligations.size();
+  return assess_protected_impact(record.obligations, release_authority, now, unbounded);
+}
+
+/// Orders the findings, names the primary one, and only then applies the bound, so
+/// that no bound can turn a refusal into a permission.
+void conclude(EvaluationReport& report, std::vector<EvaluationFinding> findings,
+              std::vector<EvaluationFinding> warnings, const ResourceLimits& limits) {
+  report.primary = primary_refusal(findings);
+  const std::string* detail = nullptr;
+  for (const EvaluationFinding& finding : findings) {
+    if (finding.code == report.primary && (detail == nullptr || finding.detail < *detail)) {
+      detail = &finding.detail;
+    }
+  }
+  if (detail != nullptr) {
+    report.primary_detail = *detail;
+  }
+  report.findings = normalize_findings(std::move(findings), limits);
+  report.warnings = normalize_findings(std::move(warnings), limits);
 }
 
 }  // namespace
@@ -229,17 +271,7 @@ Result<EvaluationReport> evaluate_transition(const EvaluationInputs& inputs) {
   if (record == nullptr) {
     add(findings, RefusalCode::UnknownUps,
         "no unit '" + command.ref.ups.value() + "' exists in the authoritative state");
-    report.findings = normalize_findings(std::move(findings), limits);
-    report.warnings = normalize_findings(std::move(warnings), limits);
-    report.primary = primary_refusal(report.findings);
-    if (report.primary != RefusalCode::None) {
-      for (const EvaluationFinding& finding : report.findings) {
-        if (finding.code == report.primary) {
-          report.primary_detail = finding.detail;
-          break;
-        }
-      }
-    }
+    conclude(report, std::move(findings), std::move(warnings), limits);
     return report;
   }
 
@@ -335,12 +367,22 @@ Result<EvaluationReport> evaluate_transition(const EvaluationInputs& inputs) {
     add(findings, RefusalCode::ContradictoryObservation,
         "the recorded observation contradicts itself: " +
             record->observation->contradiction_detail);
-  } else if (record->observation.has_value() &&
-             effective_observation == nullptr &&
-             drops_protection(command.kind)) {
-    add(findings, RefusalCode::ContradictoryObservation,
-        "the recorded observation is not fresh at the requested instant, so the protected-load "
-        "impact of a protection-dropping transition cannot be established");
+  } else if (effective_observation == nullptr && drops_protection(command.kind)) {
+    // Missing, stale and future evidence are three outcomes with three codes, and
+    // none of them is a contradiction.
+    if (!record->observation.has_value()) {
+      add(findings, RefusalCode::ReserveEvidenceMissing,
+          "no telemetry has ever been recorded for this unit, so the protected-load impact of a "
+          "protection-dropping transition cannot be established");
+    } else if (record->observation->observed_at.value() > command.now.value()) {
+      add(findings, RefusalCode::ReserveIndeterminate,
+          "the recorded observation is ahead of the requested instant beyond the tolerated skew, so "
+          "the protected-load impact of a protection-dropping transition cannot be established");
+    } else {
+      add(findings, RefusalCode::ReserveEvidenceStale,
+          "the recorded observation is not fresh at the requested instant, so the protected-load "
+          "impact of a protection-dropping transition cannot be established");
+    }
   }
 
   if (known_kind && drops_protection(command.kind)) {
@@ -349,11 +391,13 @@ Result<EvaluationReport> evaluate_transition(const EvaluationInputs& inputs) {
     if (record->obligations.empty()) {
       report.protection.impact = ProtectionImpact::Preserves;
     }
-    if (report.protection.impact == ProtectionImpact::DropsUndeclared) {
+    const ProtectedImpactReport whole =
+        whole_impact(*record, command.authority_ref, command.now, limits);
+    if (whole.impact == ProtectionImpact::DropsUndeclared) {
       std::vector<ObligationRef> lapsed_unreleased;
       std::vector<ObligationRef> active_unreleased;
-      for (const ObligationRef& ref : report.protection.unreleased) {
-        if (contains(report.protection.lapsed, ref)) {
+      for (const ObligationRef& ref : whole.unreleased) {
+        if (contains(whole.lapsed, ref)) {
           lapsed_unreleased.push_back(ref);
         } else {
           active_unreleased.push_back(ref);
@@ -395,20 +439,23 @@ Result<EvaluationReport> evaluate_transition(const EvaluationInputs& inputs) {
       scope = resolved.value();
     }
   }
+  // A grant is fenced by the epoch and incarnation of the store, never by the ones a
+  // request cites: a request from a superseded authority does not revive its grants.
+  const ControlContext authoritative{inputs.state->epoch, inputs.state->incarnation};
   const GrantAssessment cited_grant =
-      assess_grant(record->grants, command.authority_ref, scope, command.authority, command.now);
+      assess_grant(record->grants, command.authority_ref, scope, authoritative, command.now);
   report.grant = cited_grant;
 
+  std::optional<ReserveQuantity> authority_floor;
+  if (cited_grant.verdict == GrantVerdict::Allowed && cited_grant.grant.has_value()) {
+    const AuthorityGrant* grant = find_grant(*record, cited_grant.grant.value());
+    if (grant != nullptr) {
+      authority_floor = grant->reserve_floor;
+    }
+  }
   const bool reserve_relevant = known_kind && (requires_reserve(command.kind) ||
                                                command.parameters.reserve_requirement.has_value());
   if (reserve_relevant) {
-    std::optional<ReserveQuantity> authority_floor;
-    if (cited_grant.verdict == GrantVerdict::Allowed && cited_grant.grant.has_value()) {
-      const AuthorityGrant* grant = find_grant(*record, cited_grant.grant.value());
-      if (grant != nullptr && grant->reserve_floor.has_value()) {
-        authority_floor = grant->reserve_floor;
-      }
-    }
     const ReserveAssessment assessment =
         evaluate_reserve(command.parameters.reserve_requirement, record->reserve_policy,
                          record->observation.has_value() ? &record->observation.value() : nullptr,
@@ -451,6 +498,14 @@ Result<EvaluationReport> evaluate_transition(const EvaluationInputs& inputs) {
       case GrantVerdict::Fenced:
         add(findings, RefusalCode::AuthorityFenced, cited_grant.detail);
         break;
+    }
+    if (cited_grant.verdict != GrantVerdict::Denied) {
+      const AuthorityGrant* denial = denial_in_force(*record, scope, authoritative, command.now);
+      if (denial != nullptr) {
+        add(findings, RefusalCode::AuthorityDenied,
+            "grant '" + denial->ref.value() + "' explicitly denies " + to_string(scope) +
+                " and is in force, whichever authority the request cites");
+      }
     }
   }
 
@@ -497,19 +552,10 @@ Result<EvaluationReport> evaluate_transition(const EvaluationInputs& inputs) {
     }
   }
 
-  report.findings = normalize_findings(std::move(findings), limits);
-  report.warnings = normalize_findings(std::move(warnings), limits);
-  report.primary = primary_refusal(report.findings);
+  conclude(report, std::move(findings), std::move(warnings), limits);
   report.allowed = report.primary == RefusalCode::None;
   if (report.allowed) {
     report.primary_detail = "every precondition is established";
-  } else {
-    for (const EvaluationFinding& finding : report.findings) {
-      if (finding.code == report.primary) {
-        report.primary_detail = finding.detail;
-        break;
-      }
-    }
   }
   return report;
 }
@@ -522,8 +568,6 @@ ReadinessReport compute_readiness(const UpsState& state, const UpsRecord& record
                                   const ResourceLimits& limits, Tick now, bool revalidated,
                                   bool adapter_bound, std::uint32_t adapter_supported_commands,
                                   bool basis_confirmed) {
-  (void)adapter_bound;
-  (void)adapter_supported_commands;
   ReadinessReport readiness;
   readiness.ups = record.id;
   readiness.revision = record.revision;
@@ -576,10 +620,66 @@ ReadinessReport compute_readiness(const UpsState& state, const UpsRecord& record
                         record.basis != StateBasis::CommandedUnverified &&
                         record.operating != OperatingState::Unknown;
 
+  // What refuses the command whatever grant it cites: an operating state without the
+  // edge, a bound adapter that does not implement it, an authority that denies it.
+  const auto open_to = [&](CommandKind kind, OperatingState target, GrantScope scope) {
+    bool open = true;
+    if (record.operating != OperatingState::Unknown &&
+        !is_legal_operating_transition(record.operating, target)) {
+      open = false;
+      readiness.blockers.push_back(EvaluationFinding{
+          RefusalCode::IllegalOperatingTransition,
+          std::string("the transition from ") + to_string(record.operating) + " to " +
+              to_string(target) + " is not an edge of the documented transition graph"});
+    }
+    if (adapter_bound && (adapter_supported_commands & command_kind_bit(kind)) == 0) {
+      open = false;
+      readiness.blockers.push_back(EvaluationFinding{
+          RefusalCode::CapabilityUnsupported,
+          std::string("the bound adapter does not implement ") + to_string(kind)});
+    }
+    if (const AuthorityGrant* denial = denial_in_force(record, scope, context, now);
+        denial != nullptr) {
+      open = false;
+      readiness.blockers.push_back(EvaluationFinding{
+          RefusalCode::AuthorityDenied, "grant '" + denial->ref.value() + "' explicitly denies " +
+                                            to_string(scope)});
+    }
+    return open;
+  };
+  const bool static_open = open_to(CommandKind::EnterStaticBypass, OperatingState::StaticBypass,
+                                   GrantScope::BypassTransfer);
+  const bool maintenance_open =
+      open_to(CommandKind::EnterMaintenanceBypass, OperatingState::MaintenanceBypass,
+              GrantScope::MaintenanceEntry);
+  const bool test_open =
+      open_to(CommandKind::StartSelfTest, OperatingState::SelfTest, GrantScope::TestExecution);
+
+  // A request cites one authority, so the obligations stand in the way unless one
+  // authority can cover every one that still asserts protection.
+  std::optional<AuthorityRef> citable;
+  for (const ProtectedLoadObligation& obligation : record.obligations) {
+    if (obligation_is_protective(obligation) && obligation.state == ObligationState::Active) {
+      citable = obligation.asserted_by;
+      break;
+    }
+  }
+  const ProtectedImpactReport impact = whole_impact(record, citable, now, limits);
+  for (const ObligationRef& ref : impact.unreleased) {
+    if (!contains(impact.lapsed, ref)) {
+      readiness.blockers.push_back(EvaluationFinding{
+          RefusalCode::ObligationUnreleased,
+          "obligation '" + ref.value() + "' is still binding and has not been released"});
+    }
+  }
+
+  const bool contradictory = record.observation.has_value() && record.observation->contradictory;
   readiness.transfer_ready = certainly_true(transfer.transfer_ready);
-  readiness.static_bypass_ready = operable && static_bypass_ready(transfer);
-  readiness.maintenance_bypass_ready = operable && maintenance_bypass_ready(transfer);
-  readiness.test_ready = operable && !is_testing(record.operating) && observation != nullptr;
+  readiness.static_bypass_ready = operable && static_open && static_bypass_ready(transfer);
+  readiness.maintenance_bypass_ready = operable && maintenance_open &&
+                                       impact.impact != ProtectionImpact::DropsUndeclared &&
+                                       maintenance_bypass_ready(transfer);
+  readiness.test_ready = operable && test_open && !contradictory;
 
   readiness.recharge_authorized =
       scope_verdict(record, GrantScope::RechargeEnable, context, now) == GrantVerdict::Allowed;
@@ -605,6 +705,16 @@ ReadinessReport compute_readiness(const UpsState& state, const UpsRecord& record
     readiness.blockers.push_back(EvaluationFinding{
         RefusalCode::StateBasisUnverified,
         "a prior command was acknowledged but never verified"});
+  }
+  if (record.operating == OperatingState::Unknown) {
+    readiness.blockers.push_back(EvaluationFinding{
+        RefusalCode::OperatingStateUnknown,
+        "no validated observation establishes the operating state"});
+  }
+  if (contradictory) {
+    readiness.blockers.push_back(EvaluationFinding{
+        RefusalCode::ContradictoryObservation,
+        "the recorded observation contradicts itself: " + record.observation->contradiction_detail});
   }
   if (!static_bypass_ready(transfer)) {
     readiness.blockers.push_back(EvaluationFinding{

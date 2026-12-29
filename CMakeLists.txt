@@ -110,6 +110,8 @@ target_include_directories(ups_control
     "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
 target_compile_features(ups_control PUBLIC cxx_std_20)
+find_package(Threads REQUIRED)
+target_link_libraries(ups_control PUBLIC Threads::Threads)
 ups_control_apply_strict_options(ups_control)
 
 set_target_properties(ups_control PROPERTIES
@@ -197,4 +199,5 @@ endif()
 
 if(UPS_CONTROL_BUILD_TESTS)
   add_subdirectory(tests)
+  add_subdirectory(tests/contract)
 endif()

@@ -9,8 +9,18 @@
 #include <utility>
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <process.h>
+#include <windows.h>
 #else
+#include <cerrno>
+#include <csignal>
+#include <fcntl.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -23,46 +33,113 @@ namespace {
 void sleep_briefly() { std::this_thread::sleep_for(std::chrono::milliseconds(5)); }
 
 #if defined(_WIN32)
-/// `_spawnv` joins its argument array with single spaces and does not quote, so
-/// an argument containing a space is split into several arguments by the child's
-/// command-line parser. Every argument therefore has to be quoted here, which
-/// matters most for `argv[0]`: this repository's own path contains spaces.
-std::string quote_argument(const std::string& value) {
-  if (value.find_first_of(" \t\"") == std::string::npos) {
-    return value;
-  }
-  std::string quoted = "\"";
-  for (const char character : value) {
-    if (character == '"') {
-      quoted += "\\\"";
-    } else {
-      quoted += character;
+/// One argument as the child's command-line parser reads it back: always in
+/// quotes, so that an empty argument survives, with the backslashes in front of a
+/// quote doubled.
+std::wstring quote_argument(const std::string& value) {
+  std::wstring quoted = L"\"";
+  std::size_t backslashes = 0;
+  for (const wchar_t character : std::filesystem::path(value).wstring()) {
+    if (character == L'\\') {
+      ++backslashes;
+      continue;
     }
+    quoted.append(character == L'"' ? backslashes * 2 + 1 : backslashes, L'\\');
+    backslashes = 0;
+    quoted += character;
   }
-  quoted += "\"";
+  quoted.append(backslashes * 2, L'\\');
+  quoted += L'"';
   return quoted;
 }
 
-/// Builds the quoted argument storage and the pointer array over it. The storage
-/// must outlive the pointer array, so both are returned together.
-struct SpawnArguments {
-  std::vector<std::string> storage;
-  std::vector<const char*> pointers;
+/// The children of this process end with it, however it ends.
+HANDLE children_job() {
+  static const HANDLE job = [] {
+    const HANDLE created = ::CreateJobObjectW(nullptr, nullptr);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    ::SetInformationJobObject(created, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+    return created;
+  }();
+  return job;
+}
 
-  explicit SpawnArguments(const std::string& executable,
-                          const std::vector<std::string>& arguments) {
-    storage.reserve(arguments.size() + 2);
-    storage.push_back(quote_argument(executable));
-    for (const std::string& argument : arguments) {
-      storage.push_back(quote_argument(argument));
-    }
-    pointers.reserve(storage.size() + 1);
-    for (const std::string& value : storage) {
-      pointers.push_back(value.c_str());
-    }
-    pointers.push_back(nullptr);
+/// Starts a process, with both of its outputs in `output` when one is given.
+/// Returns its handle, or a null pointer.
+HANDLE start_process(const std::string& executable, const std::vector<std::string>& arguments,
+                     HANDLE output) {
+  std::wstring line = quote_argument(executable);
+  for (const std::string& argument : arguments) {
+    line += L' ';
+    line += quote_argument(argument);
   }
-};
+  STARTUPINFOW startup{};
+  startup.cb = sizeof(startup);
+  if (output != nullptr) {
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = ::GetStdHandle(STD_INPUT_HANDLE);
+    startup.hStdOutput = output;
+    startup.hStdError = output;
+  }
+  PROCESS_INFORMATION information{};
+  if (::CreateProcessW(std::filesystem::path(executable).c_str(), line.data(), nullptr, nullptr,
+                       TRUE, 0, nullptr, nullptr, &startup, &information) == 0) {
+    return nullptr;
+  }
+  ::AssignProcessToJobObject(children_job(), information.hProcess);
+  ::CloseHandle(information.hThread);
+  return information.hProcess;
+}
+
+int finish_process(HANDLE process) {
+  DWORD code = 0;
+  ::WaitForSingleObject(process, INFINITE);
+  ::GetExitCodeProcess(process, &code);
+  ::CloseHandle(process);
+  return static_cast<int>(code);
+}
+#else
+/// Starts a process, with both of its outputs in `output_file` when one is given.
+/// Returns its identifier, or zero.
+pid_t start_process(const std::string& executable, const std::vector<std::string>& arguments,
+                    const char* output_file) {
+  std::vector<std::string> storage{executable};
+  storage.insert(storage.end(), arguments.begin(), arguments.end());
+  std::vector<char*> argv;
+  for (std::string& argument : storage) {
+    argv.push_back(argument.data());
+  }
+  argv.push_back(nullptr);
+  posix_spawn_file_actions_t actions;
+  if (posix_spawn_file_actions_init(&actions) != 0) {
+    return 0;
+  }
+  bool ready = true;
+  if (output_file != nullptr) {
+    ready = posix_spawn_file_actions_addopen(&actions, 1, output_file,
+                                             O_WRONLY | O_CREAT | O_TRUNC, 0600) == 0 &&
+            posix_spawn_file_actions_adddup2(&actions, 1, 2) == 0;
+  }
+  pid_t pid = 0;
+  if (!ready ||
+      posix_spawn(&pid, executable.c_str(), &actions, nullptr, argv.data(), environ) != 0) {
+    pid = 0;
+  }
+  posix_spawn_file_actions_destroy(&actions);
+  return pid;
+}
+
+bool finish_process(pid_t pid, int& exit_code) {
+  int status = 0;
+  while (::waitpid(pid, &status, 0) < 0) {
+    if (errno != EINTR) {
+      return false;
+    }
+  }
+  exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+  return true;
+}
 #endif
 
 }  // namespace
@@ -77,125 +154,105 @@ std::uint64_t current_pid() {
 
 std::string probe_path() { return std::string(UC_PROBE_EXECUTABLE); }
 
-std::string cli_path() { return std::string(UC_CLI_EXECUTABLE); }
+std::string cli_path() {
+#if defined(UC_CLI_EXECUTABLE)
+  return std::string(UC_CLI_EXECUTABLE);
+#else
+  return std::string();  // built without the tool
+#endif
+}
 
 bool spawn_nowait(const std::string& executable, const std::vector<std::string>& arguments,
                   std::string& error) {
 #if defined(_WIN32)
-  const SpawnArguments spawn(executable, arguments);
-  // _P_NOWAIT returns the process handle as an intptr_t on Windows. The handle is
-  // intentionally not closed: the test process owns at most a handful of them and
-  // the child's identity is recovered from the pid it writes to its ready file.
-  const intptr_t result = _spawnv(_P_NOWAIT, executable.c_str(), spawn.pointers.data());
-  if (result == -1) {
-    error = "could not start the probe process";
-    return false;
-  }
-  return true;
+  // The handle is intentionally not closed: the test process owns at most a handful
+  // of them, and while it is open the operating system gives the child's identifier,
+  // which the child writes to its ready file, to no other process.
+  const bool started = start_process(executable, arguments, nullptr) != nullptr;
 #else
-  std::vector<char*> argv;
-  argv.push_back(const_cast<char*>(executable.c_str()));
-  for (const std::string& argument : arguments) {
-    argv.push_back(const_cast<char*>(argument.c_str()));
-  }
-  argv.push_back(nullptr);
-  pid_t pid = 0;
-  const int result = posix_spawn(&pid, executable.c_str(), nullptr, nullptr, argv.data(), environ);
-  if (result != 0) {
-    error = "could not start the probe process";
-    return false;
-  }
-  return true;
+  const bool started = start_process(executable, arguments, nullptr) != 0;
 #endif
+  if (!started) {
+    error = "could not start the probe process";
+  }
+  return started;
 }
 
 bool spawn_wait(const std::string& executable, const std::vector<std::string>& arguments,
                 int& exit_code, std::string& error) {
 #if defined(_WIN32)
-  const SpawnArguments spawn(executable, arguments);
-  const intptr_t result = _spawnv(_P_WAIT, executable.c_str(), spawn.pointers.data());
-  if (result == -1) {
+  const HANDLE process = start_process(executable, arguments, nullptr);
+  if (process == nullptr) {
     error = "could not start the probe process";
     return false;
   }
-  exit_code = static_cast<int>(result);
+  exit_code = finish_process(process);
   return true;
 #else
-  std::vector<char*> argv;
-  argv.push_back(const_cast<char*>(executable.c_str()));
-  for (const std::string& argument : arguments) {
-    argv.push_back(const_cast<char*>(argument.c_str()));
-  }
-  argv.push_back(nullptr);
-  pid_t pid = 0;
-  const int spawn_result = posix_spawn(&pid, executable.c_str(), nullptr, nullptr, argv.data(),
-                                      environ);
-  if (spawn_result != 0) {
+  const pid_t pid = start_process(executable, arguments, nullptr);
+  if (pid == 0) {
     error = "could not start the probe process";
     return false;
   }
-  int status = 0;
-  if (::waitpid(pid, &status, 0) < 0) {
+  if (!finish_process(pid, exit_code)) {
     error = "could not wait for the probe process";
     return false;
   }
-  exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128;
   return true;
 #endif
 }
 
 bool run_captured(const std::string& executable, const std::vector<std::string>& arguments,
                   const std::filesystem::path& output_file, int& exit_code, std::string& error) {
-  std::string command;
 #if defined(_WIN32)
-  command = quote_argument(executable);
-#else
-  command = "'" + executable + "'";
-#endif
-  for (const std::string& argument : arguments) {
-#if defined(_WIN32)
-    command += " " + quote_argument(argument);
-#else
-    command += " '" + argument + "'";
-#endif
+  // No shell in between: an argument reaches the program as it is, whatever
+  // characters it holds.
+  SECURITY_ATTRIBUTES inherited{};
+  inherited.nLength = sizeof(inherited);
+  inherited.bInheritHandle = TRUE;
+  const HANDLE output =
+      ::CreateFileW(output_file.c_str(), GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &inherited,
+                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (output == INVALID_HANDLE_VALUE) {
+    error = "could not create '" + output_file.string() + "'";
+    return false;
   }
-  command += " > ";
-#if defined(_WIN32)
-  command += quote_argument(output_file.string());
+  const HANDLE process = start_process(executable, arguments, output);
+  ::CloseHandle(output);
+  if (process == nullptr) {
+    error = "could not run '" + executable + "'";
+    return false;
+  }
+  exit_code = finish_process(process);
+  return true;
 #else
-  command += "'" + output_file.string() + "'";
-#endif
-  command += " 2>&1";
-#if defined(_WIN32)
-  // std::system runs the line through `cmd /c`. When the line contains more than
-  // two quote characters, cmd's legacy rule strips the first and last quote of the
-  // whole line, which splits the executable path at its first space and the child
-  // never starts. Wrapping the entire command in one more pair of quotes satisfies
-  // that rule and leaves every argument intact, so a value containing a space,
-  // a tab, or a double quote survives.
-  command = "\"" + command + "\"";
-#endif
-  const int result = std::system(command.c_str());
-  exit_code = result;
-  if (result == -1) {
+  const pid_t pid = start_process(executable, arguments, output_file.c_str());
+  if (pid == 0 || !finish_process(pid, exit_code)) {
     error = "could not run '" + executable + "'";
     return false;
   }
   return true;
+#endif
 }
 
 bool terminate_process(std::uint64_t pid, std::string& error) {
 #if defined(_WIN32)
-  const std::string command = "taskkill /F /PID " + std::to_string(pid) + " > NUL 2>&1";
-#else
-  const std::string command = "kill -9 " + std::to_string(pid) + " > /dev/null 2>&1";
-#endif
-  const int result = std::system(command.c_str());
-  if (result != 0) {
-    error = "taskkill reported failure for pid " + std::to_string(pid);
-    return false;
+  const HANDLE process =
+      ::OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+  bool ended = false;
+  if (process != nullptr) {
+    ended = ::TerminateProcess(process, 1) != 0 &&
+            ::WaitForSingleObject(process, INFINITE) == WAIT_OBJECT_0;
+    ::CloseHandle(process);
   }
-  return true;
+#else
+  const bool ended = pid > 1 && ::kill(static_cast<pid_t>(pid), SIGKILL) == 0;
+#endif
+  if (!ended) {
+    error = "could not terminate process " + std::to_string(pid);
+  }
+  return ended;
 }
 
 bool wait_for_file(const std::filesystem::path& path, int attempts, std::string& error) {

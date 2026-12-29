@@ -5,9 +5,13 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -56,13 +60,74 @@ Status corruption(const std::filesystem::path& path, const std::string& detail) 
   return Status::error(StatusCode::Corruption, "'" + detail::path_utf8(path) + "': " + detail);
 }
 
-bool path_exists(const std::filesystem::path& path) {
-  std::error_code error;
-  const std::filesystem::file_status status = std::filesystem::symlink_status(path, error);
-  if (error) {
+/// The largest payload that is written, which is the largest that every read with the
+/// same limits accepts again.
+std::uint64_t payload_bound(const ResourceLimits& limits) {
+  // A section length has 32 bits in the envelope.
+  return std::min({limits.max_store_bytes, limits.max_payload_bytes,
+                   std::uint64_t{std::numeric_limits<std::uint32_t>::max()}});
+}
+
+/// Whether a head marker stands at the path. Without the writer lock another process may
+/// be replacing it at this very moment, so nothing there counts only after several looks.
+Result<bool> head_exists(const std::filesystem::path& path, bool locked) {
+  for (int look = 0;; ++look) {
+    const Result<bool> found = detail::path_exists(path);
+    if (!found.ok() || found.value() || locked || look == 5) {
+      return found;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+}
+
+/// What follows the name of the store in the name of another file, or nothing. The names
+/// are compared in the platform's own form: the name of a foreign file in the same
+/// directory need not have a rendering in UTF-8.
+std::optional<std::string> suffix_of(const std::filesystem::path& name, const std::filesystem::path& store) {
+  const std::filesystem::path::string_type& full = name.native();
+  const std::filesystem::path::string_type& own = store.native();
+  if (full.size() <= own.size() || full.compare(0, own.size(), own) != 0) {
+    return std::nullopt;
+  }
+  std::string suffix;
+  for (std::size_t index = own.size(); index < full.size(); ++index) {
+    if (full[index] < 0x20 || full[index] > 0x7E) {
+      return std::nullopt;
+    }
+    suffix.push_back(static_cast<char>(full[index]));
+  }
+  return suffix;
+}
+
+/// The generation in a payload suffix ".g<16 lowercase hex digits>".
+std::optional<std::uint64_t> generation_of(const std::string& suffix) {
+  if (suffix.size() != 18 || suffix.compare(0, 2, ".g") != 0) {
+    return std::nullopt;
+  }
+  std::uint64_t value = 0;
+  for (std::size_t index = 2; index < suffix.size(); ++index) {
+    const char digit = suffix[index];
+    const bool decimal = digit >= '0' && digit <= '9';
+    if (!decimal && (digit < 'a' || digit > 'f')) {
+      return std::nullopt;
+    }
+    value = (value << 4u) | static_cast<std::uint64_t>(decimal ? digit - '0' : digit - 'a' + 10);
+  }
+  return value;
+}
+
+/// Whether a suffix is that of a staging payload, ".staging-<pid>-<n>".
+bool is_staging_suffix(const std::string& suffix) {
+  const std::string lead = ".staging-";
+  if (suffix.compare(0, lead.size(), lead) != 0) {
     return false;
   }
-  return status.type() != std::filesystem::file_type::not_found;
+  const std::size_t dash = suffix.find('-', lead.size());
+  const auto digits = [](const std::string& text) {
+    return !text.empty() && text.find_first_not_of("0123456789") == std::string::npos;
+  };
+  return dash != std::string::npos && digits(suffix.substr(lead.size(), dash - lead.size())) &&
+         digits(suffix.substr(dash + 1));
 }
 
 /// The full decoded content of one store generation.
@@ -75,8 +140,8 @@ struct StoreImage {
   std::filesystem::path payload_path;
 };
 
-Status read_store(const std::filesystem::path& raw_path, const StoreReadOptions& options,
-                  StoreImage& image) {
+Status read_store_once(const std::filesystem::path& raw_path, const StoreReadOptions& options,
+                       StoreImage& image) {
   const Status raw = detail::validate_raw_path(raw_path, options.limits.max_path_bytes);
   if (!raw.ok()) {
     return raw;
@@ -126,12 +191,13 @@ Status read_store(const std::filesystem::path& raw_path, const StoreReadOptions&
                              std::to_string(options.minimum_generation->value()) +
                              "; an older valid copy has been substituted");
   }
-  if (image.head.payload_bytes > options.limits.max_payload_bytes) {
+  const std::uint64_t largest_payload = payload_bound(options.limits);
+  if (image.head.payload_bytes > largest_payload) {
     return Status::error(StatusCode::LimitExceeded,
                          "the head marker declares a payload of " +
                              std::to_string(image.head.payload_bytes) +
                              " bytes, above the configured limit of " +
-                             std::to_string(options.limits.max_payload_bytes));
+                             std::to_string(largest_payload));
   }
 
   image.payload_path = detail::derived_path(raw_path, generation_suffix(image.head.generation));
@@ -142,13 +208,6 @@ Status read_store(const std::filesystem::path& raw_path, const StoreReadOptions&
                              std::to_string(image.head.generation.value()) +
                              " but its payload is not readable: " +
                              payload_size.status().message());
-  }
-  if (payload_size.value() != image.head.payload_bytes) {
-    return corruption(image.payload_path,
-                      "the payload is " + std::to_string(payload_size.value()) +
-                          " bytes but the head marker declares " +
-                          std::to_string(image.head.payload_bytes) +
-                          "; a partial generation is never stitched together with a whole one");
   }
   // The generation payload is held to the same path rules as the head marker. A
   // payload that is a symbolic link or a reparse point is judged before its
@@ -161,10 +220,20 @@ Status read_store(const std::filesystem::path& raw_path, const StoreReadOptions&
                              std::to_string(image.head.generation.value()) + ": " +
                              payload_shape.message());
   }
+  if (payload_size.value() != image.head.payload_bytes) {
+    return corruption(image.payload_path,
+                      "the payload is " + std::to_string(payload_size.value()) +
+                          " bytes but the head marker declares " +
+                          std::to_string(image.head.payload_bytes) +
+                          "; a partial generation is never stitched together with a whole one");
+  }
   const Result<std::vector<std::byte>> payload =
-      detail::read_file_bounded(image.payload_path, options.limits.max_payload_bytes);
+      detail::read_file_bounded(image.payload_path, largest_payload);
   if (!payload.ok()) {
     return payload.status();
+  }
+  if (payload.value().size() != image.head.payload_bytes) {
+    return corruption(image.payload_path, "the payload changed its size while it was read");
   }
   image.payload_bytes = payload_size.value();
 
@@ -298,8 +367,8 @@ Status read_store(const std::filesystem::path& raw_path, const StoreReadOptions&
                              std::to_string(path_bytes.value()) + " bytes, above the limit of " +
                              std::to_string(options.limits.max_path_bytes));
   }
-  const std::size_t expected_total = kPayloadHeaderBytes + path_bytes.value() + state_bytes.value() +
-                                     kTrailerBytes;
+  const std::uint64_t expected_total = std::uint64_t{kPayloadHeaderBytes} + path_bytes.value() +
+                                       state_bytes.value() + kTrailerBytes;
   if (expected_total != bytes.size()) {
     return corruption(image.payload_path,
                       "the declared sections total " + std::to_string(expected_total) +
@@ -315,11 +384,11 @@ Status read_store(const std::filesystem::path& raw_path, const StoreReadOptions&
     return corruption(image.payload_path,
                       "the recorded path contains an embedded NUL, so it cannot name a real file");
   }
-  const Status recorded_shape =
-      detail::validate_raw_path(std::filesystem::path(image.recorded_path), options.limits.max_path_bytes);
-  if (!recorded_shape.ok()) {
+  // Judged as the UTF-8 it is, not through a code page of this machine.
+  if (image.recorded_path.empty() || !detail::is_utf8(image.recorded_path)) {
     return corruption(image.payload_path,
-                      "the recorded path is not a usable path: " + recorded_shape.message());
+                      std::string("the recorded path is not a usable path: it is ") +
+                          (image.recorded_path.empty() ? "empty" : "not valid UTF-8"));
   }
   const std::span<const std::byte> state_span(
       bytes.data() + kPayloadHeaderBytes + path_bytes.value(), state_bytes.value());
@@ -336,6 +405,11 @@ Status read_store(const std::filesystem::path& raw_path, const StoreReadOptions&
   if (image.state.generation.value() != image.head.generation.value()) {
     return corruption(image.payload_path, "the decoded state generation disagrees with its envelope");
   }
+  if (image.state.epoch.value() != image.head.epoch.value() ||
+      image.state.incarnation.value() != image.head.incarnation.value()) {
+    return corruption(image.payload_path,
+                      "the control epoch and incarnation of the decoded state disagree with the head marker");
+  }
 
   const std::uint32_t path_crc =
       detail::crc32c(std::span<const std::byte>(
@@ -350,7 +424,7 @@ Status read_store(const std::filesystem::path& raw_path, const StoreReadOptions&
     if (!canonical.ok()) {
       return canonical.status();
     }
-    if (image.recorded_path != detail::path_utf8(canonical.value())) {
+    if (!detail::same_path_text(image.recorded_path, detail::path_utf8(canonical.value()))) {
       return Status::error(StatusCode::Conflict,
                            "the store at '" + detail::path_utf8(raw_path) +
                                "' was created at '" + image.recorded_path +
@@ -358,6 +432,30 @@ Status read_store(const std::filesystem::path& raw_path, const StoreReadOptions&
     }
   }
   return Status::success();
+}
+
+/// Reads one whole generation. A writer may publish the next generation and retire the
+/// one that is being read; what was found out about a generation the head no longer names
+/// says nothing about the store, so the read starts again with the new head.
+Status read_store(const std::filesystem::path& raw_path, const StoreReadOptions& options,
+                  StoreImage& image) {
+  for (int attempt = 0;; ++attempt) {
+    image = StoreImage{};
+    const Status status = read_store_once(raw_path, options, image);
+    if (status.ok() || attempt == 100 || image.head.generation.is_zero()) {
+      return status;
+    }
+    const Result<std::vector<std::byte>> head_bytes =
+        detail::read_file_bounded(raw_path, detail::kHeadBytes);
+    if (!head_bytes.ok()) {
+      return status;
+    }
+    const Result<detail::HeadRecord> now = detail::decode_head(head_bytes.value());
+    if (!now.ok() || (now.value().generation == image.head.generation &&
+                      now.value().identity == image.head.identity)) {
+      return status;
+    }
+  }
 }
 
 std::vector<std::byte> build_payload(const StoreIdentity& identity, StoreGeneration generation,
@@ -397,50 +495,71 @@ std::vector<std::byte> build_payload(const StoreIdentity& identity, StoreGenerat
   return body;
 }
 
-/// Retires residue that is not the committed generation. Best effort: a file that
-/// cannot be removed is reported, never silently ignored into a false success.
-void retire_residue(const std::filesystem::path& path, StoreGeneration keep,
-                    std::vector<std::string>* failures) {
+/// Calls visit(entry, suffix) for every file whose name is that of the store plus a suffix.
+template <typename Visit>
+void for_each_companion(const std::filesystem::path& path, std::vector<std::string>& failures, Visit visit) {
   std::error_code error;
   const std::filesystem::path parent =
       path.parent_path().empty() ? std::filesystem::path(".") : path.parent_path();
+  const std::filesystem::path base = path.filename();
   std::filesystem::directory_iterator iterator(parent, error);
-  if (error) {
-    if (failures != nullptr) {
-      failures->push_back("could not scan '" + detail::path_utf8(parent) + "' for residue: " +
-                          error.message());
-    }
-    return;
-  }
-  const std::string base = detail::path_utf8(path.filename());
-  const std::string keep_name = base + generation_suffix(keep);
   std::size_t examined = 0;
-  for (const std::filesystem::directory_entry& entry : iterator) {
+  for (; !error && iterator != std::filesystem::directory_iterator(); iterator.increment(error)) {
     if (++examined > kMaxResidueScanEntries) {
-      break;
+      failures.push_back("the directory '" + detail::path_utf8(parent) +
+                         "' has more entries than are looked through for residue");
+      return;
     }
-    const std::string name = detail::path_utf8(entry.path().filename());
-    if (name == keep_name) {
-      continue;
+    const std::optional<std::string> suffix = suffix_of(iterator->path().filename(), base);
+    if (suffix.has_value()) {
+      visit(iterator->path(), *suffix);
     }
-    const bool is_payload_candidate =
-        name.size() > base.size() + 2 && name.compare(0, base.size(), base) == 0 &&
-        name.compare(base.size(), 2, ".g") == 0;
-    const bool is_staging =
-        name.size() > base.size() + 9 && name.compare(0, base.size(), base) == 0 &&
-        name.compare(base.size(), 9, ".staging-") == 0;
-    const bool is_head_tmp = name == base + ".head-tmp";
-    if (!is_payload_candidate && !is_staging && !is_head_tmp) {
-      continue;
+  }
+  if (error) {
+    failures.push_back("could not scan '" + detail::path_utf8(parent) + "' for residue: " +
+                       error.message());
+  }
+}
+
+/// Retires residue that is not the committed generation: payloads, staging payloads and
+/// the staged head, by the exact names a writer gives them. Best effort: a file that
+/// cannot be removed is reported, never silently ignored into a false success.
+void retire_residue(const std::filesystem::path& path, StoreGeneration keep,
+                    std::vector<std::string>& failures) {
+  for_each_companion(path, failures, [&](const std::filesystem::path& entry, const std::string& suffix) {
+    const std::optional<std::uint64_t> generation = generation_of(suffix);
+    const bool superseded = generation.has_value() && *generation != keep.value();
+    if (!superseded && !is_staging_suffix(suffix) && suffix != ".head-tmp") {
+      return;
     }
     std::error_code remove_error;
-    const bool removed = std::filesystem::remove(entry.path(), remove_error);
-    if (remove_error && failures != nullptr) {
-      failures->push_back("could not retire residue '" + detail::path_utf8(entry.path()) +
-                          "': " + remove_error.message());
+    std::filesystem::remove(entry, remove_error);
+    if (remove_error) {
+      failures.push_back("could not retire residue '" + detail::path_utf8(entry) +
+                         "': " + remove_error.message());
     }
-    (void)removed;
+  });
+}
+
+/// A head marker is the only thing that names the committed generation. When it is gone
+/// and a generation later than the first is still there, a store was in use here, and
+/// what it held is not built over. The first generation alone holds nothing but its
+/// creation, which a writer that died while creating the store leaves behind.
+Status refuse_headless_store(const std::filesystem::path& path) {
+  std::vector<std::string> failures;
+  std::uint64_t newest = 0;
+  for_each_companion(path, failures, [&](const std::filesystem::path&, const std::string& suffix) {
+    newest = std::max(newest, generation_of(suffix).value_or(0));
+  });
+  if (!failures.empty()) {
+    return Status::error(StatusCode::IoFailure, failures.front());
   }
+  if (newest > 1) {
+    return corruption(path, "the head marker is missing but a payload of generation " +
+                                std::to_string(newest) +
+                                " is still there; a new store is never created over it");
+  }
+  return Status::success();
 }
 
 }  // namespace
@@ -458,7 +577,6 @@ struct UpsStore::Impl {
   detail::CrashInjection crash;
   std::uint64_t commit_count = 0;
   std::uint64_t staging_serial = 0;
-  std::vector<std::string> residue_failures;
 };
 
 UpsStore::~UpsStore() {
@@ -524,6 +642,46 @@ Status UpsStore::verify_file(const std::filesystem::path& path, const StoreReadO
   return Status::success();
 }
 
+namespace {
+
+/// Everything that is asked of a store that does not exist yet.
+Status validate_creation(const StoreOpenOptions& options, const std::string& recorded_path) {
+  if (options.epoch.is_zero() || options.incarnation.is_zero()) {
+    return Status::error(StatusCode::InvalidArgument,
+                         "creating a store requires a positive control epoch and incarnation");
+  }
+  if (!is_valid_instant(options.created_at)) {
+    return Status::error(StatusCode::InvalidArgument,
+                         "creating a store requires a positive creation instant");
+  }
+  // The preconditions of an open hold for a missing store too: a caller that requires a
+  // certain store, or one that is past a generation, is not given a new one.
+  if (options.expected_store_identity.has_value()) {
+    return Status::error(StatusCode::StaleAuthority,
+                         "no store exists at '" + detail::path_utf8(options.path) +
+                             "' but the caller requires identity " +
+                             options.expected_store_identity->to_hex() + "; a new store would carry another");
+  }
+  if (options.minimum_generation.has_value() && options.minimum_generation->value() > 1) {
+    return Status::error(StatusCode::StaleGeneration,
+                         "no store exists at '" + detail::path_utf8(options.path) +
+                             "' but the caller requires generation " +
+                             std::to_string(options.minimum_generation->value()) +
+                             "; a new store would start below it");
+  }
+  // The recorded path is the resolved one, which can be longer than the one given. What
+  // no later open would accept is not written.
+  if (recorded_path.size() > options.limits.max_path_bytes) {
+    return Status::error(StatusCode::LimitExceeded,
+                         "the resolved store path is " + std::to_string(recorded_path.size()) +
+                             " bytes, above the configured limit of " +
+                             std::to_string(options.limits.max_path_bytes));
+  }
+  return Status::success();
+}
+
+}  // namespace
+
 Result<std::shared_ptr<UpsStore>> UpsStore::open(const StoreOpenOptions& options) {
   const Status raw = detail::validate_raw_path(options.path, options.limits.max_path_bytes);
   if (!raw.ok()) {
@@ -543,6 +701,7 @@ Result<std::shared_ptr<UpsStore>> UpsStore::open(const StoreOpenOptions& options
   Impl& impl = *store->impl_;
   impl.path = options.path;
   impl.canonical = canonical.value();
+  // A new store records where it is created. An existing one keeps what it recorded.
   impl.recorded_path = detail::path_utf8(canonical.value());
   impl.access = options.access;
   impl.writable = options.access == StoreAccess::ReadWrite;
@@ -555,15 +714,25 @@ Result<std::shared_ptr<UpsStore>> UpsStore::open(const StoreOpenOptions& options
   impl.head.path_crc32c = detail::crc32c(std::span<const std::byte>(
       reinterpret_cast<const std::byte*>(impl.recorded_path.data()), impl.recorded_path.size()));
 
-  const bool exists = path_exists(options.path);
-  if (!exists && options.access == StoreAccess::ReadOnly) {
+  Result<bool> present = head_exists(options.path, false);
+  if (!present.ok()) {
+    return present.status();
+  }
+  if (!present.value() && options.access == StoreAccess::ReadOnly) {
     return Status::error(StatusCode::NotFound,
                          "no store exists at '" + detail::path_utf8(options.path) + "'");
   }
-  if (!exists && !options.create_if_missing) {
+  if (!present.value() && !options.create_if_missing) {
     return Status::error(StatusCode::NotFound,
                          "no store exists at '" + detail::path_utf8(options.path) +
                              "' and creation was not requested");
+  }
+  if (!present.value()) {
+    // Refused before the lock file is made: a creation that cannot happen leaves nothing.
+    const Status creatable = validate_creation(options, impl.recorded_path);
+    if (!creatable.ok()) {
+      return creatable;
+    }
   }
 
   if (impl.writable) {
@@ -573,7 +742,19 @@ Result<std::shared_ptr<UpsStore>> UpsStore::open(const StoreOpenOptions& options
       return lock.status();
     }
     impl.lock = std::move(lock.value());
+    // Asked again now that nobody else can create or replace the store: another writer
+    // may have created it, and closed it again, since the first look.
+    present = head_exists(options.path, true);
+    if (!present.ok()) {
+      return present.status();
+    }
+    if (!present.value() && !options.create_if_missing) {
+      return Status::error(StatusCode::NotFound,
+                           "no store exists at '" + detail::path_utf8(options.path) +
+                               "' and creation was not requested");
+    }
   }
+  const bool exists = present.value();
 
   store->path_ = options.path;
   store->open_ = true;
@@ -591,15 +772,16 @@ Result<std::shared_ptr<UpsStore>> UpsStore::open(const StoreOpenOptions& options
     }
     impl.head = image.head;
     impl.head.payload_bytes = image.payload_bytes;
+    impl.recorded_path = image.recorded_path;
     store->opened_state_ = std::shared_ptr<const UpsState>(new UpsState(image.state));
   } else {
-    if (options.epoch.is_zero() || options.incarnation.is_zero()) {
-      return Status::error(StatusCode::InvalidArgument,
-                           "creating a store requires a positive control epoch and incarnation");
+    // Asked again: the store may have gone since the first look.
+    Status creatable = validate_creation(options, impl.recorded_path);
+    if (creatable.ok()) {
+      creatable = refuse_headless_store(options.path);
     }
-    if (!is_valid_instant(options.created_at)) {
-      return Status::error(StatusCode::InvalidArgument,
-                           "creating a store requires a positive creation instant");
+    if (!creatable.ok()) {
+      return creatable;
     }
     UpsState state;
     state.generation = StoreGeneration{1};
@@ -647,7 +829,9 @@ Result<std::shared_ptr<UpsStore>> UpsStore::open(const StoreOpenOptions& options
   info.revalidated_at = state.revalidated_at;
   info.committed_at = impl.head.committed_at;
   info.recorded_path = impl.recorded_path;
-  info.path_binding_matches = impl.recorded_path == impl.recorded_path;
+  // When binding is enforced a mismatch was refused while the store was read.
+  info.path_binding_matches =
+      detail::same_path_text(impl.recorded_path, detail::path_utf8(impl.canonical));
   info.writable = impl.writable;
   info.format_version = kStoreFormatVersion;
   info.head_bytes = detail::kHeadBytes;
@@ -658,18 +842,9 @@ Result<std::shared_ptr<UpsStore>> UpsStore::open(const StoreOpenOptions& options
   info.idempotency_count = state.idempotency.size();
   info.commit_count = impl.commit_count;
 
-  if (options.enforce_path_binding) {
-    info.path_binding_matches = impl.recorded_path == detail::path_utf8(impl.canonical);
-    if (!info.path_binding_matches) {
-      (void)store->close();
-      return Status::error(StatusCode::Conflict,
-                           "the store at '" + detail::path_utf8(options.path) +
-                               "' was created at '" + impl.recorded_path + "'");
-    }
-  }
-
   if (impl.writable) {
-    retire_residue(options.path, impl.head.generation, &impl.residue_failures);
+    info.residue_failures.clear();
+    retire_residue(options.path, impl.head.generation, info.residue_failures);
   }
   return store;
 }
@@ -714,8 +889,8 @@ Result<CommitResult> UpsStore::commit(const UpsState& state) {
     }
   }
 
-  ++impl.commit_count;
-  const std::uint64_t ordinal = impl.commit_count;
+  // Counted once it has happened.
+  const std::uint64_t ordinal = impl.commit_count + 1;
   const std::uint64_t start = now_nanos();
   CommitMetrics metrics;
 
@@ -727,11 +902,12 @@ Result<CommitResult> UpsStore::commit(const UpsState& state) {
   const std::vector<std::byte> payload =
       build_payload(impl.head.identity, state.generation, state.epoch, state.incarnation,
                     impl.recorded_path, encoded.value(), payload_crc);
-  if (payload.size() > impl.limits.max_store_bytes) {
+  const std::uint64_t largest_payload = payload_bound(impl.limits);
+  if (payload.size() > largest_payload) {
     return Status::error(StatusCode::LimitExceeded,
                          "the encoded payload is " + std::to_string(payload.size()) +
                              " bytes, above the configured store limit of " +
-                             std::to_string(impl.limits.max_store_bytes));
+                             std::to_string(largest_payload));
   }
 
   detail::HeadRecord next = impl.head;
@@ -770,7 +946,7 @@ Result<CommitResult> UpsStore::commit(const UpsState& state) {
   }
 
   detail::maybe_crash(impl.crash, DurableCrashPoint::BeforeStagingWrite, ordinal);
-  Status status = detail::write_file(staging_path, payload, impl.limits.max_store_bytes, false);
+  Status status = detail::write_file(staging_path, payload, largest_payload, false);
   if (!status.ok()) {
     return status;
   }
@@ -785,7 +961,7 @@ Result<CommitResult> UpsStore::commit(const UpsState& state) {
   metrics.staging_write_nanos = written_at - encoded_at;
 
   const Result<std::vector<std::byte>> readback =
-      detail::read_file_bounded(staging_path, impl.limits.max_store_bytes);
+      detail::read_file_bounded(staging_path, largest_payload);
   if (!readback.ok()) {
     (void)detail::remove_file(staging_path);
     return readback.status();
@@ -830,28 +1006,40 @@ Result<CommitResult> UpsStore::commit(const UpsState& state) {
   status = detail::atomic_replace(staging_path, payload_path);
   if (!status.ok()) {
     (void)detail::remove_file(staging_path);
+    (void)detail::remove_file(payload_path);
     (void)detail::remove_file(head_tmp);
     return status;
   }
 
+  std::vector<std::string> cleanup_failures;
   const std::filesystem::path previous_payload =
       detail::derived_path(impl.path, generation_suffix(impl.head.generation));
   status = detail::atomic_replace(head_tmp, impl.path);
   if (!status.ok()) {
-    (void)detail::remove_file(payload_path);
-    (void)detail::remove_file(head_tmp);
-    return status;
+    // The head decides, not the answer to the rename: when it already names the new
+    // generation the commit has happened, and its payload is the store.
+    const Result<std::vector<std::byte>> published =
+        detail::read_file_bounded(impl.path, detail::kHeadBytes);
+    if (!published.ok() || published.value() != head_bytes.value()) {
+      const Result<bool> standing = detail::path_exists(impl.path);
+      if (published.ok() || (standing.ok() && !standing.value())) {
+        (void)detail::remove_file(payload_path);
+      }
+      (void)detail::remove_file(head_tmp);
+      return status;
+    }
+    cleanup_failures.push_back(status.message());
   }
   // ---- THE COMMIT POINT ----
   // The authoritative head now names the new generation. Everything before this
   // line is invisible; everything after it is housekeeping.
   impl.head = next;
+  impl.commit_count = ordinal;
   const std::uint64_t published_at = now_nanos();
   metrics.publish_nanos = published_at - verified_at;
 
   detail::maybe_crash(impl.crash, DurableCrashPoint::AfterHeadCommit, ordinal);
 
-  std::vector<std::string> cleanup_failures;
   if (!(previous_payload == payload_path)) {
     std::error_code remove_error;
     std::filesystem::remove(previous_payload, remove_error);
@@ -860,7 +1048,7 @@ Result<CommitResult> UpsStore::commit(const UpsState& state) {
                                  "': " + remove_error.message());
     }
   }
-  retire_residue(impl.path, state.generation, &cleanup_failures);
+  retire_residue(impl.path, state.generation, cleanup_failures);
   const std::uint64_t cleaned_at = now_nanos();
   metrics.cleanup_nanos = cleaned_at - published_at;
   metrics.total_nanos = cleaned_at - start;
@@ -879,6 +1067,7 @@ Result<CommitResult> UpsStore::commit(const UpsState& state) {
   info_.attempt_count = state.attempts.size();
   info_.idempotency_count = state.idempotency.size();
   info_.commit_count = impl.commit_count;
+  info_.residue_failures = std::move(cleanup_failures);
 
   CommitResult result;
   result.generation = state.generation;

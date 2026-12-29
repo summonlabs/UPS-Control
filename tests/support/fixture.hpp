@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "ups_control/engine.hpp"
@@ -80,6 +81,13 @@ struct Fixture {
 /// Counts the lines of a file, or zero when it does not exist. The line reader
 /// itself lives in proc.hpp, next to the process helpers that use it.
 std::size_t count_lines(const std::filesystem::path& path);
+
+/// Makes a symbolic link to a file. The library of MinGW cannot, Windows can.
+void create_file_link(const std::filesystem::path& target, const std::filesystem::path& link,
+                      std::error_code& error);
+
+/// Whether the name itself is a link, wherever it leads.
+bool is_file_link(const std::filesystem::path& path);
 
 /// Writes text to a file, creating it when needed.
 void write_text(const std::filesystem::path& path, const std::string& text);

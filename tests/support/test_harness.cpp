@@ -234,14 +234,19 @@ std::string display(std::nullptr_t) { return "nullptr"; }
 
 int run_all(int argc, char** argv) {
   std::string filter;
-  if (argc > 1) {
+  std::string only;
+  if (argc > 2 && std::string(argv[1]) == "--case") {
+    // Exactly the one case of that name; the exit status is 2 when there is none.
+    only = argv[2];
+  } else if (argc > 1) {
     filter = argv[1];
   }
   std::size_t passed = 0;
   std::size_t failed = 0;
   for (const TestCase& test : registry()) {
     const std::string full_name = test.suite + "." + test.name;
-    if (!filter.empty() && full_name.find(filter) == std::string::npos) {
+    if ((!filter.empty() && full_name.find(filter) == std::string::npos) ||
+        (!only.empty() && test.name != only)) {
       continue;
     }
     const std::size_t before = state().checks_failed;
@@ -269,6 +274,9 @@ int run_all(int argc, char** argv) {
   }
   std::cout << "\n" << passed << " passed, " << failed << " failed\n";
   std::cout.flush();
+  if (!only.empty() && passed + failed == 0) {
+    return 2;
+  }
   return failed == 0 ? 0 : 1;
 }
 

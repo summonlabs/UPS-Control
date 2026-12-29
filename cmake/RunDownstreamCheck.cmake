@@ -10,8 +10,20 @@
 # did not earn.
 
 foreach(required UC_SOURCE_DIR UC_BINARY_DIR UC_PREFIX)
-  if(NOT DEFINED ${required})
+  if("${${required}}" STREQUAL "")
     message(FATAL_ERROR "RunDownstreamCheck.cmake requires -D${required}=...")
+  endif()
+  # The nested project resolves a relative path against a folder of its own.
+  get_filename_component(${required} "${${required}}" ABSOLUTE)
+endforeach()
+
+# The binary folder is emptied below, so nothing this check reads may lie in it.
+foreach(input UC_SOURCE_DIR UC_PREFIX)
+  string(FIND "${${input}}/" "${UC_BINARY_DIR}/" uc_position)
+  if(uc_position EQUAL 0)
+    message(FATAL_ERROR
+            "UC_BINARY_DIR '${UC_BINARY_DIR}' is emptied by this check and holds "
+            "${input} '${${input}}'. Name a folder of its own.")
   endif()
 endforeach()
 
@@ -38,14 +50,18 @@ set(uc_run_serial 0)
 function(uc_run description)
   math(EXPR uc_run_serial "${uc_run_serial} + 1")
   if(WIN32 AND NOT uc_vcvars STREQUAL "" AND EXISTS "${uc_vcvars}")
-    set(uc_batch "${UC_BINARY_DIR}/uc-run-${uc_run_serial}.bat")
-    set(uc_script "@echo off\r\ncall \"${uc_vcvars}\" >nul 2>&1\r\n")
+    # The batch file is named relative to the folder it runs in: cmd takes the quotes
+    # off a path that holds blanks together with parentheses or an ampersand.
+    set(uc_batch "uc-run-${uc_run_serial}.bat")
+    set(uc_script "@echo off\r\nchcp 65001 >nul\r\ncall \"${uc_vcvars}\" >nul 2>&1\r\n")
     foreach(argument IN LISTS ARGN)
+      string(REPLACE "%" "%%" argument "${argument}")
       set(uc_script "${uc_script}\"${argument}\" ")
     endforeach()
     set(uc_script "${uc_script}\r\nexit /b %ERRORLEVEL%\r\n")
-    file(WRITE "${uc_batch}" "${uc_script}")
-    execute_process(COMMAND cmd /c "${uc_batch}"
+    file(WRITE "${UC_BINARY_DIR}/${uc_batch}" "${uc_script}")
+    execute_process(COMMAND cmd /c ".\\${uc_batch}"
+      WORKING_DIRECTORY "${UC_BINARY_DIR}"
       RESULT_VARIABLE uc_result
       OUTPUT_VARIABLE uc_output
       ERROR_VARIABLE uc_output)
@@ -87,6 +103,12 @@ if(DEFINED UC_GENERATOR AND NOT UC_GENERATOR STREQUAL "")
 endif()
 if(DEFINED UC_CONFIG AND NOT UC_CONFIG STREQUAL "")
   list(APPEND configure_command "-DCMAKE_BUILD_TYPE=${UC_CONFIG}")
+endif()
+# The consumer links a library this compiler built. The Visual Studio generators
+# choose the compiler themselves.
+if(DEFINED UC_CXX_COMPILER AND NOT UC_CXX_COMPILER STREQUAL "" AND
+   NOT "${UC_GENERATOR}" MATCHES "Visual Studio")
+  list(APPEND configure_command "-DCMAKE_CXX_COMPILER=${UC_CXX_COMPILER}")
 endif()
 
 # A multi-configuration generator (Visual Studio, Xcode) ignores CMAKE_BUILD_TYPE

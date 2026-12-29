@@ -1,14 +1,25 @@
 #include "ups_control/state.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "detail/digest.hpp"
 #include "detail/serialization.hpp"
 
 namespace ups_control {
+namespace {
+
+/// True when an epoch and incarnation lie ahead of the authority of the state. A
+/// handoff only ever moves forward, so nothing can have been issued there yet.
+bool ahead_of_authority(ControlEpoch epoch, Incarnation incarnation, const UpsState& state) {
+  return std::tie(epoch, incarnation) > std::tie(state.epoch, state.incarnation);
+}
+
+}  // namespace
 
 const char* to_string(OperationKind kind) noexcept {
   switch (kind) {
@@ -155,6 +166,20 @@ Status validate_state(const UpsState& state, const ResourceLimits& limits) {
                            "units must be strictly ordered by identifier: '" +
                                state.units[index].id.value() + "'");
     }
+    for (const AuthorityGrant& grant : state.units[index].grants) {
+      if (ahead_of_authority(grant.epoch, grant.incarnation, state)) {
+        return Status::error(StatusCode::InvariantViolation,
+                             "grant '" + grant.ref.value() +
+                                 "' was issued under an authority ahead of the current one");
+      }
+    }
+    for (const ProtectedLoadObligation& obligation : state.units[index].obligations) {
+      if (obligation.epoch > state.epoch) {
+        return Status::error(StatusCode::InvariantViolation,
+                             "obligation '" + obligation.ref.value() +
+                                 "' was asserted under an epoch ahead of the current one");
+      }
+    }
   }
 
   for (std::size_t index = 0; index < state.attempts.size(); ++index) {
@@ -185,14 +210,20 @@ Status validate_state(const UpsState& state, const ResourceLimits& limits) {
     // has to be recorded: refusing to persist it would turn a recorded
     // StaleRevision refusal into an unrecorded invariant violation, and would leave
     // no journal entry and no idempotency binding behind.
-    if (is_terminal(attempt.phase) && attempt.refusal.has_value() &&
-        attempt.phase != AttemptPhase::Refused) {
+    if (attempt.refusal.has_value() && attempt.phase != AttemptPhase::Refused) {
       return Status::error(StatusCode::InvariantViolation,
                            "only a refused attempt may carry a refusal record");
     }
     if (attempt.phase == AttemptPhase::Refused && !attempt.refusal.has_value()) {
       return Status::error(StatusCode::InvariantViolation,
                            "a refused attempt must record why it was refused");
+    }
+    // A refused request may have cited any authority; an accepted one may not.
+    if (attempt.phase != AttemptPhase::Refused &&
+        ahead_of_authority(attempt.epoch, attempt.incarnation, state)) {
+      return Status::error(StatusCode::InvariantViolation,
+                           "attempt " + std::to_string(attempt.id.value()) +
+                               " was accepted under an authority ahead of the current one");
     }
     if (attempt.phase == AttemptPhase::Verified &&
         attempt.verification != VerificationVerdict::Verified) {
@@ -206,7 +237,7 @@ Status validate_state(const UpsState& state, const ResourceLimits& limits) {
                            "acknowledgement");
     }
   }
-  if (state.last_attempt.value() != 0 && !state.attempts.empty() &&
+  if (!state.attempts.empty() &&
       state.last_attempt.value() < state.attempts.back().id.value()) {
     return Status::error(StatusCode::InvariantViolation,
                          "the last attempt ordinal is behind the journal");
@@ -218,19 +249,25 @@ Status validate_state(const UpsState& state, const ResourceLimits& limits) {
       return Status::error(StatusCode::DuplicateIdentity,
                            "the idempotency key '" + entry.key.value() + "' is bound twice");
     }
-    if (find_attempt(state, entry.attempt) == nullptr) {
+    const AttemptRecord* attempt = find_attempt(state, entry.attempt);
+    if (attempt == nullptr) {
       return Status::error(StatusCode::InvariantViolation,
                            "the idempotency binding for '" + entry.key.value() +
                                "' names attempt " + std::to_string(entry.attempt.value()) +
                                " which is not in the journal");
     }
+    if (!(attempt->key == entry.key) || attempt->plan_digest != entry.plan_digest) {
+      return Status::error(StatusCode::InvariantViolation,
+                           "the idempotency binding for '" + entry.key.value() +
+                               "' names attempt " + std::to_string(entry.attempt.value()) +
+                               " which records a different request");
+    }
   }
-  if (!state.idempotency.empty() && !state.attempts.empty()) {
-    for (const IdempotencyEntry& entry : state.idempotency) {
-      if (entry.attempt.value() > state.last_attempt.value()) {
-        return Status::error(StatusCode::InvariantViolation,
-                             "an idempotency binding names an attempt above the last ordinal");
-      }
+  for (std::size_t index = 1; index < state.idempotency.size(); ++index) {
+    if (!(state.idempotency[index - 1].attempt < state.idempotency[index].attempt)) {
+      return Status::error(StatusCode::InvariantViolation,
+                           "the idempotency bindings must be ordered from the oldest attempt to "
+                           "the newest");
     }
   }
 
@@ -243,6 +280,17 @@ Status validate_state(const UpsState& state, const ResourceLimits& limits) {
     if (state.commit_log[index].generation.value() > state.generation.value()) {
       return Status::error(StatusCode::InvariantViolation,
                            "the commit log names a generation ahead of the committed head");
+    }
+    // An attempt may have left the bounded journal; a unit is never removed.
+    if (state.commit_log[index].attempt > state.last_attempt) {
+      return Status::error(StatusCode::InvariantViolation,
+                           "the commit log names an attempt above the last ordinal");
+    }
+    if (!state.commit_log[index].ups.empty() &&
+        find_ups(state, state.commit_log[index].ups) == nullptr) {
+      return Status::error(StatusCode::InvariantViolation,
+                           "the commit log names unit '" + state.commit_log[index].ups.value() +
+                               "' which does not exist");
     }
   }
 
@@ -295,8 +343,23 @@ Result<std::vector<std::byte>> encode_canonical_state(const UpsState& state,
 }
 
 std::uint64_t canonical_state_digest(const UpsState& state) {
-  const Result<std::vector<std::byte>> encoded =
-      encode_canonical_state(state, ResourceLimits::defaults());
+  // The digest describes the state, not the limits somebody opened it with.
+  ResourceLimits unbounded;
+  unbounded.max_store_bytes = std::numeric_limits<std::uint64_t>::max();
+  unbounded.max_payload_bytes = std::numeric_limits<std::uint64_t>::max();
+  for (std::size_t* bound :
+       {&unbounded.max_ups_units, &unbounded.max_obligations_per_ups,
+        &unbounded.max_grants_per_ups, &unbounded.max_attempt_journal,
+        &unbounded.max_idempotency_records, &unbounded.max_commit_log, &unbounded.max_findings,
+        &unbounded.max_obligations_at_risk, &unbounded.max_identifier_bytes,
+        &unbounded.max_label_bytes, &unbounded.max_detail_bytes, &unbounded.max_path_bytes,
+        &unbounded.max_idempotency_key_bytes, &unbounded.max_history_results}) {
+    *bound = std::numeric_limits<std::size_t>::max();
+  }
+  unbounded.max_reserve_milliwatt_hours = std::numeric_limits<std::int64_t>::max();
+  unbounded.max_reserve_seconds = std::numeric_limits<std::int64_t>::max();
+  unbounded.max_tick_span = std::numeric_limits<std::int64_t>::max();
+  const Result<std::vector<std::byte>> encoded = encode_canonical_state(state, unbounded);
   if (!encoded.ok()) {
     return 0;
   }

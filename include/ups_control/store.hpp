@@ -5,6 +5,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "ups_control/ids.hpp"
 #include "ups_control/limits.hpp"
@@ -100,7 +101,9 @@ struct StoreInfo {
   Tick updated_at;
   Tick revalidated_at;
   Tick committed_at;
+  /// The path of the store at the moment it was created. A store that was moved keeps it.
   std::string recorded_path;
+  /// Whether \c recorded_path names the path this handle was opened at.
   bool path_binding_matches = true;
   bool writable = false;
   bool created = false;
@@ -112,6 +115,8 @@ struct StoreInfo {
   std::size_t attempt_count = 0;
   std::size_t idempotency_count = 0;
   std::uint64_t commit_count = 0;
+  /// What the last clean-up (at the open or after the last commit) could not remove.
+  std::vector<std::string> residue_failures;
 };
 
 /// Timings of one durable commit, in nanoseconds, from \c std::chrono::steady_clock.

@@ -196,6 +196,15 @@ ProtectedImpactReport assess_protected_impact(
     }
   }
 
+  // Decided on the whole lists: a bound shortens the report, never the impact.
+  if (!report.unreleased.empty()) {
+    report.impact = ProtectionImpact::DropsUndeclared;
+  } else if (!report.at_risk.empty()) {
+    report.impact = ProtectionImpact::ReducedWithAuthority;
+  } else {
+    report.impact = ProtectionImpact::Preserves;
+  }
+
   if (report.at_risk.size() > limits.max_obligations_at_risk) {
     report.at_risk.resize(limits.max_obligations_at_risk);
   }
@@ -207,14 +216,6 @@ ProtectedImpactReport assess_protected_impact(
   }
   if (report.lapsed.size() > limits.max_obligations_at_risk) {
     report.lapsed.resize(limits.max_obligations_at_risk);
-  }
-
-  if (!report.unreleased.empty()) {
-    report.impact = ProtectionImpact::DropsUndeclared;
-  } else if (!report.at_risk.empty()) {
-    report.impact = ProtectionImpact::ReducedWithAuthority;
-  } else {
-    report.impact = ProtectionImpact::Preserves;
   }
   return report;
 }

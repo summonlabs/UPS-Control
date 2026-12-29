@@ -6,6 +6,7 @@
 #include <memory>
 #include <string>
 
+#include "example_store.hpp"
 #include "ups_control/engine.hpp"
 
 namespace {
@@ -45,10 +46,9 @@ TelemetryReport healthy_report(const UpsId& ups, HardwareGeneration hardware, Ti
 int main(int argc, char** argv) {
   const std::filesystem::path store_path =
       argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path("example-bypass.upsstore");
-  std::error_code error;
-  std::filesystem::remove(store_path, error);
-  std::filesystem::remove(std::filesystem::path(store_path.string() + ".g1"), error);
-  std::filesystem::remove(std::filesystem::path(store_path.string() + ".lock"), error);
+  if (const Status removed = example::remove_previous_store(store_path, "ups-b2"); !removed.ok()) {
+    return fail(removed);
+  }
 
   const Tick now{2000};
   const ControlContext context{ControlEpoch{9}, Incarnation{4}};
@@ -187,5 +187,5 @@ int main(int argc, char** argv) {
             << " verified=" << to_string(issued.value().verification) << "\n";
   std::cout << "note: an acknowledgement is not an effect; the transfer is verified "
                "only against fresh telemetry\n";
-  return 0;
+  return std::cout.flush() ? 0 : 1;
 }

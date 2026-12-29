@@ -341,11 +341,12 @@ methodology, and the remaining limitations.
 
 ```
 ctest --test-dir build-rel -C Release
-100% tests passed, 0 tests failed out of 15
+100% tests passed, 0 tests failed out of 40
 ```
 
-15 test executables, 295 test cases, structured by proof obligation rather than by
-target count. There is no test timeout anywhere in this repository. The suite
+40 test executables, 514 test cases, structured by proof obligation rather than by
+target count; 25 of them (`test_contract_*`) hold the code to this document, the
+documents in `docs/` and the header comments. There is no test timeout anywhere in this repository. The suite
 includes real multiprocess tests (writer exclusion, process-death release of writer
 authority, disjoint lock tenures), real process death at every durable stage of the
 commit protocol with both the journal and the adapter's effects log asserted at each

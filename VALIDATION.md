@@ -33,14 +33,14 @@ and no per-file warning override exists in this repository.
 
 ## Automated tests
 
-15 test executables, one per group of proof obligations, 295 test cases. There is
+40 test executables, one per group of proof obligations, 514 test cases. There is
 no test timeout anywhere: no CTest `TIMEOUT` property, no timeout wrapper, no
 watchdog process, and no forced termination that is classified as a pass. A test
 that did not finish would be a defect to diagnose.
 
 ```
 ctest --test-dir build-rel -C Release
-100% tests passed, 0 tests failed out of 15     (65.2 s)
+100% tests passed, 0 tests failed out of 40
 ```
 
 | Executable | Cases | What it proves |
@@ -60,13 +60,14 @@ ctest --test-dir build-rel -C Release
 | `uc_test_property` | 3 | seeded randomized state-machine walks against an independent model, with a reproducible transcript digest |
 | `uc_test_adversarial` | 34 | declared-length boundaries on both sides, absurd sizes, malformed and truncated artifacts, path attacks, Unicode, symlinks and reparse points, reordered events, integer boundaries, tiny limits |
 | `uc_test_cli` | 40 | the full administration path through real processes and real stores, including exit codes, JSON structure and every refusal reached from the tool |
+| `test_contract_*` | 219 | 25 executables, one per subject: every promise of README, `docs/` and the header comments, with the tables of the documents written out by hand and random histories compared with an independent model |
 
 Configuration matrices:
 
 ```
-Release : 15/15 passed, 295 cases           (65.2 s)
-Debug   : 15/15 passed                       (81.2 s)
-ASan    : 15/15 passed                       (112.7 s)
+Release : 40/40 passed, 514 cases
+Debug   : 40/40 passed
+ASan    : 40/40 passed
 ```
 
 ## Real multiprocess and crash results
@@ -123,7 +124,7 @@ and real operating-system termination, not a simulated crash.
 
 ## AddressSanitizer
 
-`/fsanitize=address` on MSVC 19.44 built the entire suite, and all 15 executables
+`/fsanitize=address` on MSVC 19.44 built the entire suite, and all 40 executables
 pass under it with no sanitizer diagnostic. The sanitizer was confirmed active in
 the same shell with `ASAN_OPTIONS=verbosity=1`, which prints
 `AddressSanitizer Init done`.
@@ -171,7 +172,7 @@ which is what the field-by-field round-trip contract requires.
 ```
 fresh clone, configure -> build -> ctest -> install -> downstream -> examples
 configure_exit=0  build_exit=0  ctest_exit=0
-100% tests passed, 0 tests failed out of 15     (65.0 s)
+100% tests passed, 0 tests failed out of 40
 install_exit=0    downstream_exit=0
 example_lifecycle exit=0  example_bypass_refusal exit=0
 example_stale_evidence exit=0  example_restart exit=0
@@ -324,9 +325,9 @@ pinned by at least one test.
   `Unsupported` phase is reached when an adapter reports a command as unimplemented
   after issuance, which the library supports and the CLI exposes through
   `ack --outcome unsupported`.
-* **The CLI takes narrow (`char**`) arguments.** A non-ASCII store path passed as a
-  command line argument depends on the active code page; the library API handles
-  arbitrary Unicode paths correctly, which the adversarial suite proves directly.
+* **The examples take narrow (`char**`) arguments.** A non-ASCII store path passed to
+  an example as a command line argument depends on the active code page; the library
+  API and the `ups-control` tool handle arbitrary Unicode paths.
 * **`RevalidationReport` deliberately counts evidence staleness separately** from an
   undecided reserve, and an undecided reserve separately from one known to be below
   the floor. The three counters are documented on the struct.

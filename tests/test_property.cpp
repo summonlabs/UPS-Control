@@ -41,10 +41,6 @@ std::uint64_t mix(std::uint64_t digest, std::uint64_t value) {
   return digest;
 }
 
-std::uint64_t mix_status(std::uint64_t digest, const Status& status) {
-  return mix(digest, static_cast<std::uint64_t>(status.code()));
-}
-
 struct Setup {
   std::unique_ptr<uc_test::ScratchDirectory> scratch;
   std::filesystem::path store_path;
@@ -468,8 +464,6 @@ enum class WalkAction : std::size_t {
   Revalidate,
   Register,
 };
-
-constexpr std::size_t kWalkActionCount = 13;
 
 const char* walk_action_name(WalkAction action) {
   switch (action) {

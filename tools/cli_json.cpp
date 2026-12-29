@@ -85,6 +85,12 @@ std::string json_quote_utf8(const std::string& value) {
       for (std::size_t offset = 1; valid && offset < length; ++offset) {
         valid = is_utf8_continuation(static_cast<unsigned char>(value[index + offset]));
       }
+      if (valid && length > 2) {
+        // Overlong forms, surrogates, and code points above U+10FFFF are no UTF-8.
+        const auto second = static_cast<unsigned char>(value[index + 1]);
+        valid = !(byte == 0xE0u && second < 0xA0u) && !(byte == 0xEDu && second > 0x9Fu) &&
+                !(byte == 0xF0u && second < 0x90u) && !(byte == 0xF4u && second > 0x8Fu);
+      }
       if (valid) {
         out.append(value, index, length);
         index += length;

@@ -297,25 +297,17 @@ VerificationVerdict verify_attempt(const AttemptRecord& attempt,
              " and cannot be verified from this phase";
     return VerificationVerdict::Indeterminate;
   }
-  if (attempt.phase == AttemptPhase::Acknowledged || attempt.ack == AckOutcome::NoResponse) {
-    // Verification is still permitted after a lost acknowledgement: the device may
-    // have acted. The observation must nonetheless be newer than the issuance.
-    if (!is_valid_instant(observation.observed_at)) {
-      detail = "the observation carries no usable instant";
-      return VerificationVerdict::Indeterminate;
-    }
-    if (attempt.acknowledged_at.value() > 0 &&
-        observation.observed_at.value() <= attempt.acknowledged_at.value()) {
-      detail = "the observation is not newer than the acknowledgement";
-      return VerificationVerdict::Indeterminate;
-    }
-    if (attempt.acknowledged_at.value() == 0 &&
-        observation.observed_at.value() <= attempt.submitted_at.value()) {
-      detail = "the observation is not newer than the issuance";
-      return VerificationVerdict::Indeterminate;
-    }
-  } else if (observation.observed_at.value() <= attempt.acknowledged_at.value()) {
-    detail = "the observation is not newer than the acknowledgement";
+  if (!is_valid_instant(observation.observed_at)) {
+    detail = "the observation carries no usable instant";
+    return VerificationVerdict::Indeterminate;
+  }
+  // Verification is still permitted after a lost acknowledgement: the device may
+  // have acted. The observation must nonetheless be newer than the issuance.
+  const bool acknowledged = attempt.acknowledged_at.value() > 0;
+  const Tick reference = acknowledged ? attempt.acknowledged_at : attempt.submitted_at;
+  if (observation.observed_at.value() <= reference.value()) {
+    detail = acknowledged ? "the observation is not newer than the acknowledgement"
+                          : "the observation is not newer than the issuance";
     return VerificationVerdict::Indeterminate;
   }
 
@@ -334,7 +326,7 @@ VerificationVerdict verify_attempt(const AttemptRecord& attempt,
 
   if (attempt.parameters.verification_dwell.value() > 0) {
     const Result<std::int64_t> age =
-        checked_sub(observation.observed_at.value(), attempt.acknowledged_at.value());
+        checked_sub(observation.observed_at.value(), reference.value());
     if (!age.ok()) {
       detail = "the dwell cannot be computed from the recorded instants";
       return VerificationVerdict::Indeterminate;

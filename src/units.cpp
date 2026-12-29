@@ -1,5 +1,6 @@
 #include "ups_control/units.hpp"
 
+#include <limits>
 #include <string>
 
 namespace ups_control {
@@ -18,6 +19,16 @@ Status unit_mismatch(ReserveUnit left, ReserveUnit right) {
 constexpr std::int64_t kThousand = 1000;
 constexpr std::int64_t kMillion = 1000 * 1000;
 constexpr std::int64_t kBasisPointMaximum = 10000;
+
+/// The bounds of the arithmetic alone. Conversion and comparison are exact for every
+/// quantity that any configured limit admits; the configured limit itself is applied
+/// where a quantity enters.
+ResourceLimits representable_limits() {
+  ResourceLimits limits;
+  limits.max_reserve_milliwatt_hours = (std::numeric_limits<std::int64_t>::max)();
+  limits.max_reserve_seconds = (std::numeric_limits<std::int64_t>::max)();
+  return limits;
+}
 
 }  // namespace
 
@@ -130,7 +141,7 @@ bool reserve_units_comparable(ReserveUnit left, ReserveUnit right) noexcept {
 }
 
 Result<ReserveQuantity> convert_reserve(const ReserveQuantity& quantity, ReserveUnit target) {
-  const Status valid = validate_reserve_quantity(quantity, ResourceLimits{});
+  const Status valid = validate_reserve_quantity(quantity, representable_limits());
   if (!valid.ok()) {
     return valid;
   }
@@ -290,7 +301,7 @@ Status validate_power_quantity(const PowerQuantity& quantity, const ResourceLimi
 }
 
 Result<PowerQuantity> convert_power(const PowerQuantity& quantity, PowerUnit target) {
-  const Status valid = validate_power_quantity(quantity, ResourceLimits{});
+  const Status valid = validate_power_quantity(quantity, representable_limits());
   if (!valid.ok()) {
     return valid;
   }

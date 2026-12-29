@@ -793,7 +793,7 @@ UC_TEST(evidence, provenance_quality_reason_and_activity_tokens_round_trip) {
     provenance_tokens.push_back(token);
     UC_CHECK_EQ(UC_REQUIRE_OK(parse_provenance(token)), provenance);
   }
-  for (const std::string& token : {"", "AdapterReported", "adapter reported", "hardware",
+  for (const std::string token : {"", "AdapterReported", "adapter reported", "hardware",
                                    "synthetic", "audit"}) {
     UC_CHECK_MSG(!parse_provenance(token).ok(),
                  "parse_provenance accepted the unknown token '" + token + "'");

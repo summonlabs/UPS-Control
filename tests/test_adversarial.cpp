@@ -87,16 +87,6 @@ std::filesystem::path payload_path_for(const std::filesystem::path& store,
   return result;
 }
 
-std::vector<std::string> directory_names(const std::filesystem::path& directory) {
-  std::vector<std::string> names;
-  for (const std::filesystem::directory_entry& entry :
-       std::filesystem::directory_iterator(directory)) {
-    names.push_back(path_to_utf8(entry.path().filename()));
-  }
-  std::sort(names.begin(), names.end());
-  return names;
-}
-
 // ---------------------------------------------------------------------------
 // A crafted canonical state section, written with the library's own primitives
 // ---------------------------------------------------------------------------
@@ -734,14 +724,14 @@ UC_TEST(adversarial, a_payload_reached_through_a_link_is_refused_before_its_cont
                                                  const char* what, StatusCode expected) {
     std::filesystem::remove(payload, error);
     error.clear();
-    std::filesystem::create_symlink(link_target, payload, error);
+    uc_test::create_file_link(link_target, payload, error);
     if (error) {
       UC_CHECK_MSG(false, std::string("the payload symlink for the ") + what +
                               " case could not be created, so it was not exercised: " +
                               error.message());
       return;
     }
-    UC_CHECK(std::filesystem::is_symlink(std::filesystem::symlink_status(payload)));
+    UC_CHECK(uc_test::is_file_link(payload));
     const Result<std::shared_ptr<const UpsState>> linked =
         UpsStore::read_file(path, StoreReadOptions{});
     UC_CHECK_MSG(!linked.ok(), std::string("a payload reached through a link was adopted for the ") +
@@ -886,13 +876,13 @@ UC_TEST(adversarial, dangling_symlink_path_is_refused) {
   uc_test::ScratchDirectory scratch("adversarial-dangling-link");
   const std::filesystem::path link = scratch.file("link.upsstore");
   std::error_code error;
-  std::filesystem::create_symlink(scratch.file("does-not-exist.upsstore"), link, error);
+  uc_test::create_file_link(scratch.file("does-not-exist.upsstore"), link, error);
   if (error) {
     UC_CHECK_MSG(false, "the dangling store symlink could not be created, so this sub-case was not "
                         "exercised: " + error.message());
     return;
   }
-  UC_CHECK(std::filesystem::is_symlink(std::filesystem::symlink_status(link)));
+  UC_CHECK(uc_test::is_file_link(link));
 
   StoreOpenOptions options;
   options.path = link;
@@ -910,7 +900,7 @@ UC_TEST(adversarial, dangling_symlink_path_is_refused) {
   const Result<std::filesystem::path> created = make_real_store(real);
   UC_REQUIRE_OK(created);
   const std::filesystem::path good_link = scratch.file("good-link.upsstore");
-  std::filesystem::create_symlink(real, good_link, error);
+  uc_test::create_file_link(real, good_link, error);
   if (error) {
     UC_CHECK_MSG(false, "the store symlink could not be created: " + error.message());
     return;

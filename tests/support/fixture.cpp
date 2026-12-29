@@ -9,6 +9,16 @@
 
 #include "proc.hpp"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace uc_test {
 namespace {
 
@@ -226,6 +236,29 @@ Result<AttemptRecord> Fixture::abandon(AttemptId attempt, Tick at, const std::st
   request.attempt = attempt;
   request.reason = reason;
   return engine->abandon(request);
+}
+
+void create_file_link(const std::filesystem::path& target, const std::filesystem::path& link,
+                      std::error_code& error) {
+  error.clear();
+#if defined(_WIN32)
+  // The second flag, for users without the privilege, is not in every SDK by name.
+  constexpr DWORD kAllowUnprivileged = 0x2;
+  if (::CreateSymbolicLinkW(link.wstring().c_str(), target.wstring().c_str(), kAllowUnprivileged) == 0) {
+    error = std::error_code(static_cast<int>(::GetLastError()), std::system_category());
+  }
+#else
+  std::filesystem::create_symlink(target, link, error);
+#endif
+}
+
+bool is_file_link(const std::filesystem::path& path) {
+#if defined(_WIN32)
+  const DWORD attributes = ::GetFileAttributesW(path.wstring().c_str());
+  return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+#else
+  return std::filesystem::is_symlink(std::filesystem::symlink_status(path));
+#endif
 }
 
 std::size_t count_lines(const std::filesystem::path& path) {

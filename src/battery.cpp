@@ -73,6 +73,16 @@ ReserveAssessment evaluate_reserve(const std::optional<ReserveRequirement>& requ
                                    const std::optional<ReserveQuantity>& authority_floor, Tick now,
                                    bool revalidated) {
   ReserveAssessment assessment;
+  // The identity and the freshness of the evidence do not depend on the verdict:
+  // recorded evidence is never reported as never observed.
+  if (observation != nullptr) {
+    assessment.evidence = observation->evidence;
+    assessment.observed_at = observation->observed_at;
+    assessment.freshness =
+        revalidated ? evaluate_freshness(observation->observed_at, now,
+                                         FreshnessPolicy{policy.max_evidence_age, policy.max_future_skew})
+                    : FreshnessVerdict::NotRevalidated;
+  }
 
   std::vector<ReserveQuantity> floors;
   if (requirement.has_value()) {
@@ -118,11 +128,8 @@ ReserveAssessment evaluate_reserve(const std::optional<ReserveRequirement>& requ
     return assessment;
   }
 
-  assessment.evidence = observation->evidence;
-  assessment.observed_at = observation->observed_at;
-
   const ReserveObservation& reserve = observation->battery.reserve;
-  if (reserve.state == ReserveState::Unknown) {
+  if (reserve.state != ReserveState::Known) {
     set_indeterminate(assessment, ReserveIndeterminacy::EvidenceUnknown,
                       std::string("the device reports the reserve as unknown (") +
                           to_string(reserve.unknown_reason) +
@@ -136,11 +143,7 @@ ReserveAssessment evaluate_reserve(const std::optional<ReserveRequirement>& requ
     return assessment;
   }
 
-  const FreshnessPolicy freshness{policy.max_evidence_age, policy.max_future_skew};
-  const FreshnessVerdict verdict =
-      evaluate_freshness(observation->observed_at, now, freshness);
-  assessment.freshness = verdict;
-  switch (verdict) {
+  switch (assessment.freshness) {
     case FreshnessVerdict::Stale: {
       const Result<TickSpan> age = observation_age(observation->observed_at, now);
       if (age.ok()) {

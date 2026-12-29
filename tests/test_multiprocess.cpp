@@ -18,8 +18,12 @@
 #include <vector>
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <process.h>
 #include <windows.h>
 #else
@@ -47,8 +51,6 @@ constexpr const char* kGrantText = "test-authority";
 /// Inside the freshness window of the prepared observation (observed at 1000
 /// with max_evidence_age 600), so a probe submission is evaluated on its merits.
 constexpr std::int64_t kProbeTick = 1500;
-/// After the prepared store's last committed instant and after any handoff.
-constexpr std::int64_t kParentTick = 6000;
 /// Bound of every readiness poll. A loop that runs out fails; it never turns a
 /// missing fact into a pass.
 constexpr int kPollAttempts = 20000;

@@ -1,7 +1,9 @@
 #include "detail/serialization.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -32,8 +34,12 @@ template <typename Enum>
 Status write_enum(ByteWriter& writer, Enum value, const char* field, int lowest, int highest) {
   const int numeric = static_cast<int>(value);
   if (numeric < lowest || numeric > highest) {
-    return range_error(field, static_cast<std::uint64_t>(numeric),
-                       static_cast<std::uint64_t>(lowest), static_cast<std::uint64_t>(highest));
+    // The value came from a caller, not from an artifact.
+    return Status::error(
+        StatusCode::InvalidArgument,
+        range_error(field, static_cast<std::uint64_t>(numeric), static_cast<std::uint64_t>(lowest),
+                    static_cast<std::uint64_t>(highest))
+            .message());
   }
   writer.u8(static_cast<std::uint8_t>(numeric));
   return Status::success();
@@ -74,9 +80,30 @@ Result<Tick> read_instant(ByteReader& reader, const char* field) {
   return Tick{raw.value()};
 }
 
+/// A configured text bound as the format can express it: a length is a `u32`, and
+/// a larger bound must not wrap around to a smaller one.
+std::uint32_t text_bound(std::size_t max_bytes) {
+  constexpr std::size_t kLargest = (std::numeric_limits<std::uint32_t>::max)();
+  return static_cast<std::uint32_t>((std::min)(max_bytes, kLargest));
+}
+
+/// The number of records to reserve memory for: never more than the bytes that are
+/// left can hold, whatever count the artifact declares.
+std::size_t reservable(const ByteReader& reader, std::uint32_t count,
+                       std::size_t smallest_record_bytes) {
+  return (std::min)(static_cast<std::size_t>(count), reader.remaining() / smallest_record_bytes);
+}
+
+constexpr std::size_t kSmallestUnitBytes = 97;
+constexpr std::size_t kSmallestObligationBytes = 76;
+constexpr std::size_t kSmallestGrantBytes = 80;
+constexpr std::size_t kSmallestAttemptBytes = 147;
+constexpr std::size_t kSmallestIdempotencyBytes = 29;
+constexpr std::size_t kSmallestCommitBytes = 41;
+
 Status write_text(ByteWriter& writer, const std::string& value, std::size_t max_bytes,
                   const char* field) {
-  const Status status = writer.text(value, static_cast<std::uint32_t>(max_bytes));
+  const Status status = writer.text(value, text_bound(max_bytes));
   if (!status.ok()) {
     return field_error(field, status);
   }
@@ -84,11 +111,21 @@ Status write_text(ByteWriter& writer, const std::string& value, std::size_t max_
 }
 
 Result<std::string> read_text(ByteReader& reader, std::size_t max_bytes, const char* field) {
-  const Result<std::string> text = reader.text(static_cast<std::uint32_t>(max_bytes));
+  const Result<std::string> text = reader.text(text_bound(max_bytes));
   if (!text.ok()) {
     return field_error(field, text.status());
   }
   return text.value();
+}
+
+/// Writes an identifier that the reader requires to be one.
+Status write_identifier(ByteWriter& writer, const std::string& value, std::size_t max_bytes,
+                        const char* field) {
+  const Status status = validate_identifier(value, max_bytes);
+  if (!status.ok()) {
+    return field_error(field, status);
+  }
+  return write_text(writer, value, max_bytes, field);
 }
 
 Status write_reserve_observation(ByteWriter& writer, const ReserveObservation& observation,
@@ -434,11 +471,17 @@ Status write_obligation(ByteWriter& writer, const ProtectedLoadObligation& oblig
     return status;
   }
   writer.u8(obligation.released_by.has_value() ? 1u : 0u);
-  status = write_text(writer,
-                      obligation.released_by.has_value() ? obligation.released_by->value() : std::string(),
-                      limits.max_identifier_bytes, "obligation.released_by");
+  status = obligation.released_by.has_value()
+               ? write_identifier(writer, obligation.released_by->value(),
+                                  limits.max_identifier_bytes, "obligation.released_by")
+               : write_text(writer, std::string(), limits.max_identifier_bytes,
+                            "obligation.released_by");
   if (!status.ok()) {
     return status;
+  }
+  // Zero stands for "not released", so only a real instant can be recorded.
+  if (obligation.released_at.has_value() && !is_valid_instant(obligation.released_at.value())) {
+    return Status::error(StatusCode::InvalidArgument, "obligation.released_at must be positive");
   }
   writer.i64(obligation.released_at.has_value() ? obligation.released_at->value() : 0);
   status = write_text(writer, obligation.release_reason, limits.max_detail_bytes,
@@ -794,9 +837,15 @@ Result<AuthorityGrant> read_grant(ByteReader& reader, const ResourceLimits& limi
 Status write_command_parameters(ByteWriter& writer, const CommandParameters& parameters,
                                 const ResourceLimits& limits) {
   writer.u8(parameters.asserted_target.has_value() ? 1u : 0u);
-  writer.u8(parameters.asserted_target.has_value()
-                ? static_cast<std::uint8_t>(parameters.asserted_target.value())
-                : 0u);
+  if (parameters.asserted_target.has_value()) {
+    const Status status = write_enum(writer, parameters.asserted_target.value(),
+                                     "attempt.parameters.asserted_target", 1, 12);
+    if (!status.ok()) {
+      return status;
+    }
+  } else {
+    writer.u8(0u);
+  }
   writer.u8(parameters.reserve_requirement.has_value() ? 1u : 0u);
   writer.u8(parameters.reserve_requirement.has_value()
                 ? static_cast<std::uint8_t>(parameters.reserve_requirement->minimum.unit)
@@ -876,7 +925,8 @@ Result<CommandParameters> read_command_parameters(ByteReader& reader, const Reso
 
 Status write_attempt(ByteWriter& writer, const AttemptRecord& attempt, const ResourceLimits& limits) {
   writer.u64(attempt.id.value());
-  Status status = write_text(writer, attempt.key.value(), limits.max_idempotency_key_bytes, "attempt.key");
+  Status status = write_identifier(writer, attempt.key.value(), limits.max_idempotency_key_bytes,
+                                   "attempt.key");
   if (!status.ok()) {
     return status;
   }
@@ -930,12 +980,18 @@ Status write_attempt(ByteWriter& writer, const AttemptRecord& attempt, const Res
   if (!status.ok()) {
     return status;
   }
-  writer.i64(attempt.acknowledged_at.value());
+  status = write_instant(writer, attempt.acknowledged_at, "attempt.acknowledged_at");
+  if (!status.ok()) {
+    return status;
+  }
   status = write_enum(writer, attempt.observed, "attempt.observed", 0, 4);
   if (!status.ok()) {
     return status;
   }
-  writer.i64(attempt.observed_at.value());
+  status = write_instant(writer, attempt.observed_at, "attempt.observed_at");
+  if (!status.ok()) {
+    return status;
+  }
   status = write_enum(writer, attempt.observed_state, "attempt.observed_state", 0, 12);
   if (!status.ok()) {
     return status;
@@ -957,12 +1013,16 @@ Status write_attempt(ByteWriter& writer, const AttemptRecord& attempt, const Res
   if (!status.ok()) {
     return status;
   }
-  writer.i64(attempt.verified_at.value());
+  status = write_instant(writer, attempt.verified_at, "attempt.verified_at");
+  if (!status.ok()) {
+    return status;
+  }
   writer.u8(attempt.verification_evidence.has_value() ? 1u : 0u);
-  status = write_text(writer,
-                      attempt.verification_evidence.has_value() ? attempt.verification_evidence->value()
-                                                                : std::string(),
-                      limits.max_identifier_bytes, "attempt.verification_evidence");
+  status = attempt.verification_evidence.has_value()
+               ? write_identifier(writer, attempt.verification_evidence->value(),
+                                  limits.max_identifier_bytes, "attempt.verification_evidence")
+               : write_text(writer, std::string(), limits.max_identifier_bytes,
+                            "attempt.verification_evidence");
   if (!status.ok()) {
     return status;
   }
@@ -1428,7 +1488,8 @@ Result<UpsRecord> read_unit(ByteReader& reader, const ResourceLimits& limits) {
                              " obligations, the limit is " +
                              std::to_string(limits.max_obligations_per_ups));
   }
-  unit.obligations.reserve(obligation_count.value());
+  unit.obligations.reserve(
+      reservable(reader, obligation_count.value(), kSmallestObligationBytes));
   for (std::uint32_t index = 0; index < obligation_count.value(); ++index) {
     const Result<ProtectedLoadObligation> obligation = read_obligation(reader, limits);
     if (!obligation.ok()) {
@@ -1446,7 +1507,7 @@ Result<UpsRecord> read_unit(ByteReader& reader, const ResourceLimits& limits) {
                          "unit declares " + std::to_string(grant_count.value()) +
                              " grants, the limit is " + std::to_string(limits.max_grants_per_ups));
   }
-  unit.grants.reserve(grant_count.value());
+  unit.grants.reserve(reservable(reader, grant_count.value(), kSmallestGrantBytes));
   for (std::uint32_t index = 0; index < grant_count.value(); ++index) {
     const Result<AuthorityGrant> grant = read_grant(reader, limits);
     if (!grant.ok()) {
@@ -1497,6 +1558,11 @@ Result<UpsRecord> read_unit(ByteReader& reader, const ResourceLimits& limits) {
 Result<std::vector<std::byte>> encode_head(const HeadRecord& head) {
   if (head.identity.is_zero()) {
     return Status::error(StatusCode::InvalidArgument, "a head marker must carry a store identity");
+  }
+  if (head.generation.is_zero() || head.epoch.is_zero() || head.incarnation.is_zero()) {
+    return Status::error(StatusCode::InvalidArgument,
+                         "a head marker must name a positive generation, control epoch, and "
+                         "incarnation");
   }
   ByteWriter writer;
   for (const char byte : kHeadMagic) {
@@ -1653,6 +1719,9 @@ Result<HeadRecord> decode_head(std::span<const std::byte> bytes) {
     return created_at.status();
   }
   head.created_at = Tick{created_at.value()};
+  if (head.committed_at.value() < 0 || head.created_at.value() < 0) {
+    return Status::error(StatusCode::Corruption, "head marker instants must not be negative");
+  }
   for (int index = 0; index < 24; ++index) {
     const Result<std::uint8_t> reserved = reader.u8();
     if (!reserved.ok()) {
@@ -1690,9 +1759,15 @@ Result<std::vector<std::byte>> encode_state(const UpsState& state, const Resourc
   writer.u64(state.generation.value());
   writer.u64(state.epoch.value());
   writer.u64(state.incarnation.value());
-  writer.i64(state.created_at.value());
-  writer.i64(state.updated_at.value());
-  writer.i64(state.revalidated_at.value());
+  for (const auto& [instant, field] :
+       {std::pair<Tick, const char*>{state.created_at, "state.created_at"},
+        std::pair<Tick, const char*>{state.updated_at, "state.updated_at"},
+        std::pair<Tick, const char*>{state.revalidated_at, "state.revalidated_at"}}) {
+    const Status status = write_instant(writer, instant, field);
+    if (!status.ok()) {
+      return status;
+    }
+  }
   writer.u64(state.last_attempt.value());
   writer.u64(state.operation_count);
 
@@ -1712,19 +1787,24 @@ Result<std::vector<std::byte>> encode_state(const UpsState& state, const Resourc
   }
   writer.u32(static_cast<std::uint32_t>(state.idempotency.size()));
   for (const IdempotencyEntry& entry : state.idempotency) {
-    const Status status = writer.text(entry.key.value(), static_cast<std::uint32_t>(limits.max_idempotency_key_bytes));
+    Status status = write_identifier(writer, entry.key.value(), limits.max_idempotency_key_bytes,
+                                     "idempotency.key");
     if (!status.ok()) {
       return status;
     }
     writer.u64(entry.attempt.value());
     writer.u64(entry.plan_digest);
-    writer.i64(entry.recorded_at.value());
+    status = write_instant(writer, entry.recorded_at, "idempotency.recorded_at");
+    if (!status.ok()) {
+      return status;
+    }
   }
   writer.u32(static_cast<std::uint32_t>(state.commit_log.size()));
   for (const CommitLogEntry& entry : state.commit_log) {
     writer.u64(entry.generation.value());
     writer.u64(entry.attempt.value());
-    const Status status = writer.text(entry.key.value(), static_cast<std::uint32_t>(limits.max_idempotency_key_bytes));
+    const Status status = write_text(writer, entry.key.value(), limits.max_idempotency_key_bytes,
+                                     "commit_log.key");
     if (!status.ok()) {
       return status;
     }
@@ -1732,12 +1812,16 @@ Result<std::vector<std::byte>> encode_state(const UpsState& state, const Resourc
     if (!kind.ok()) {
       return kind;
     }
-    const Status ups = writer.text(entry.ups.value(), static_cast<std::uint32_t>(limits.max_identifier_bytes));
+    const Status ups =
+        write_text(writer, entry.ups.value(), limits.max_identifier_bytes, "commit_log.ups");
     if (!ups.ok()) {
       return ups;
     }
     writer.u64(entry.revision.value());
-    writer.i64(entry.at.value());
+    const Status at = write_instant(writer, entry.at, "commit_log.at");
+    if (!at.ok()) {
+      return at;
+    }
   }
   return writer.take();
 }
@@ -1819,7 +1903,7 @@ Result<UpsState> decode_state(std::span<const std::byte> bytes, const ResourceLi
                          "the payload declares " + std::to_string(unit_count.value()) +
                              " units, the limit is " + std::to_string(limits.max_ups_units));
   }
-  state.units.reserve(unit_count.value());
+  state.units.reserve(reservable(reader, unit_count.value(), kSmallestUnitBytes));
   for (std::uint32_t index = 0; index < unit_count.value(); ++index) {
     const Result<UpsRecord> unit = read_unit(reader, limits);
     if (!unit.ok()) {
@@ -1838,7 +1922,7 @@ Result<UpsState> decode_state(std::span<const std::byte> bytes, const ResourceLi
                              " attempts, the limit is " +
                              std::to_string(limits.max_attempt_journal));
   }
-  state.attempts.reserve(attempt_count.value());
+  state.attempts.reserve(reservable(reader, attempt_count.value(), kSmallestAttemptBytes));
   for (std::uint32_t index = 0; index < attempt_count.value(); ++index) {
     const Result<AttemptRecord> attempt = read_attempt(reader, limits);
     if (!attempt.ok()) {
@@ -1857,10 +1941,11 @@ Result<UpsState> decode_state(std::span<const std::byte> bytes, const ResourceLi
                              " idempotency bindings, the limit is " +
                              std::to_string(limits.max_idempotency_records));
   }
-  state.idempotency.reserve(idempotency_count.value());
+  state.idempotency.reserve(
+      reservable(reader, idempotency_count.value(), kSmallestIdempotencyBytes));
   for (std::uint32_t index = 0; index < idempotency_count.value(); ++index) {
     IdempotencyEntry entry;
-    const Result<std::string> key = reader.text(static_cast<std::uint32_t>(limits.max_idempotency_key_bytes));
+    const Result<std::string> key = reader.text(text_bound(limits.max_idempotency_key_bytes));
     if (!key.ok()) {
       return key.status();
     }
@@ -1880,11 +1965,11 @@ Result<UpsState> decode_state(std::span<const std::byte> bytes, const ResourceLi
       return digest.status();
     }
     entry.plan_digest = digest.value();
-    const Result<std::int64_t> recorded_at = reader.i64();
+    const Result<Tick> recorded_at = read_instant(reader, "idempotency.recorded_at");
     if (!recorded_at.ok()) {
       return recorded_at.status();
     }
-    entry.recorded_at = Tick{recorded_at.value()};
+    entry.recorded_at = recorded_at.value();
     state.idempotency.push_back(entry);
   }
 
@@ -1898,7 +1983,7 @@ Result<UpsState> decode_state(std::span<const std::byte> bytes, const ResourceLi
                              " commit log entries, the limit is " +
                              std::to_string(limits.max_commit_log));
   }
-  state.commit_log.reserve(commit_count.value());
+  state.commit_log.reserve(reservable(reader, commit_count.value(), kSmallestCommitBytes));
   for (std::uint32_t index = 0; index < commit_count.value(); ++index) {
     CommitLogEntry entry;
     const Result<std::uint64_t> generation_value = reader.u64();
@@ -1911,7 +1996,7 @@ Result<UpsState> decode_state(std::span<const std::byte> bytes, const ResourceLi
       return attempt.status();
     }
     entry.attempt = AttemptId{attempt.value()};
-    const Result<std::string> key = reader.text(static_cast<std::uint32_t>(limits.max_idempotency_key_bytes));
+    const Result<std::string> key = reader.text(text_bound(limits.max_idempotency_key_bytes));
     if (!key.ok()) {
       return key.status();
     }
@@ -1928,7 +2013,7 @@ Result<UpsState> decode_state(std::span<const std::byte> bytes, const ResourceLi
       return operation.status();
     }
     entry.operation = operation.value();
-    const Result<std::string> ups = reader.text(static_cast<std::uint32_t>(limits.max_identifier_bytes));
+    const Result<std::string> ups = reader.text(text_bound(limits.max_identifier_bytes));
     if (!ups.ok()) {
       return ups.status();
     }
@@ -1944,11 +2029,11 @@ Result<UpsState> decode_state(std::span<const std::byte> bytes, const ResourceLi
       return revision.status();
     }
     entry.revision = StateRevision{revision.value()};
-    const Result<std::int64_t> at = reader.i64();
+    const Result<Tick> at = read_instant(reader, "commit_log.at");
     if (!at.ok()) {
       return at.status();
     }
-    entry.at = Tick{at.value()};
+    entry.at = at.value();
     state.commit_log.push_back(entry);
   }
 

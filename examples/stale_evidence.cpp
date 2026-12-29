@@ -6,6 +6,7 @@
 #include <memory>
 #include <string>
 
+#include "example_store.hpp"
 #include "ups_control/engine.hpp"
 
 namespace {
@@ -22,10 +23,9 @@ int fail(const Status& status) {
 int main(int argc, char** argv) {
   const std::filesystem::path store_path =
       argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path("example-stale.upsstore");
-  std::error_code error;
-  std::filesystem::remove(store_path, error);
-  std::filesystem::remove(std::filesystem::path(store_path.string() + ".g1"), error);
-  std::filesystem::remove(std::filesystem::path(store_path.string() + ".lock"), error);
+  if (const Status removed = example::remove_previous_store(store_path, "ups-c3"); !removed.ok()) {
+    return fail(removed);
+  }
 
   const Tick now{3000};
   const ControlContext context{ControlEpoch{11}, Incarnation{2}};
@@ -181,5 +181,5 @@ int main(int argc, char** argv) {
   // An unsupported command name is refused; it is never mapped to a neighbour.
   const Result<CommandKind> unsupported = parse_command_kind("go_to_bypass");
   std::cout << "unsupported_command=" << to_string(unsupported.status().code()) << "\n";
-  return 0;
+  return std::cout.flush() ? 0 : 1;
 }
